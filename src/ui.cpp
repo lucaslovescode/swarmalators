@@ -1,5 +1,7 @@
 #include "ui.h"
 
+#include "embedded.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -23,7 +25,7 @@ namespace {
 
 // ---------------------------------------------------------------------------------------------
 // Fonts. The reference uses Inter / Space Grotesk / JetBrains Mono, which aren't shipped with it;
-// we bundle DejaVu Sans / Sans Mono (assets/fonts, Bitstream Vera license) and load each size
+// we embed DejaVu Sans / Sans Mono (assets/fonts, Bitstream Vera license) and load each size
 // as its own atlas so text is pixel-crisp.
 // ---------------------------------------------------------------------------------------------
 struct Fonts {
@@ -64,14 +66,14 @@ const char* kAllText =
     "{|}~ θσΣΔωφ·→←−±≈ẋ×–";
 
 Font LoadUiFont(const char* file, int size) {
-    const char* path = TextFormat("%sassets/fonts/%s", GetApplicationDirectory(), file);
-    if (!FileExists(path)) {
-        TraceLog(LOG_WARNING, "UI: font %s not found, using raylib default font", path);
+    const EmbeddedFile* ef = FindEmbedded(TextFormat("assets/fonts/%s", file));
+    if (!ef) {
+        TraceLog(LOG_WARNING, "UI: font %s not embedded, using raylib default font", file);
         return GetFontDefault();
     }
     int count = 0;
     int* cps = LoadCodepoints(kAllText, &count);
-    Font f = LoadFontEx(path, size, cps, count);
+    Font f = LoadFontFromMemory(".ttf", ef->data, (int)ef->size, size, cps, count);
     UnloadCodepoints(cps);
     SetTextureFilter(f.texture, TEXTURE_FILTER_BILINEAR);
     return f;
@@ -532,7 +534,7 @@ UiActions UiPanel(Rectangle area, UiState& s) {
     }
     {
         std::vector<Piece> keys = {{"Space pause · Backspace reset · G trails · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom · "
-                                   "Hold ← rewind, → forward (Shift ×4) · Q/W J+/− · E/R K+/− · T/Y σ+/−",
+                                   "Hold ← rewind, → forward (Shift ×4) · Q/W J+/− · E/R K+/− · T/Y σ+/− · P screenshot",
                                    &F.mono11, pal::muted}};
         const float lh = 17.6f;  // 11px × 1.6
         y += DrawWrapped(keys, x, y, w, lh, true) * lh;
@@ -564,6 +566,18 @@ UiActions UiPanel(Rectangle area, UiState& s) {
     EndScissorMode();
     gContentH = y - yStart;
     return act;
+}
+
+void UiToast(Rectangle canvas, const char* msg) {
+    const Font& m = F.mono12;
+    const float pad = 8, x = canvas.x + 16, y = canvas.y + 14;
+    const float tw = std::fmin(TextW(m, msg), canvas.width - 32 - 2 * pad);
+    const Rectangle box = {x, y, tw + 2 * pad, m.baseSize + 2 * pad};
+    DrawRectangleRec(box, pal::panel);
+    DrawRectangleLinesEx(box, 1, pal::line);
+    BeginScissorMode((int)(x + pad), (int)y, (int)tw, (int)box.height);  // long paths are clipped
+    Text(m, msg, x + pad, y + pad, pal::fg);
+    EndScissorMode();
 }
 
 void UiHud(Rectangle canvas, const HudValues& h) {

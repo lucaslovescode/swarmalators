@@ -24,18 +24,20 @@ cmake -B build-dbg -DCMAKE_BUILD_TYPE=Debug && cmake --build build-dbg -j
   `OPENGL_VERSION=4.3`, which turns on `rlLoadComputeShaderProgram`, `rlLoadShaderBuffer`,
   `rlBindShaderBuffer`, `rlComputeShaderDispatch` and related functions in rlgl.
   `raylib/examples/others/rlgl_compute_shader.c` (in `build/_deps/raylib-src`) is the canonical usage example.
-- GLSL files live in `shaders/` and are copied next to the executable at build time.
-  **Load them relative to `GetApplicationDirectory()`, not the working directory**, or the
-  `.exe` breaks when launched from elsewhere.
-- UI fonts (DejaVu Sans / Sans Mono, Bitstream Vera license) live in `assets/fonts/` and are copied
-  next to the executable like `shaders/`. The reference's web fonts aren't shipped with it.
+- GLSL files live in `shaders/`; UI fonts (DejaVu Sans / Sans Mono, Bitstream Vera license) in
+  `assets/fonts/`; the icon in `assets/` (regenerate with `python3 tools/make_icon.py`). All of these are
+  **compiled into the executable** (`cmake/embed.cmake` → `build*/embedded_files.cpp`, looked up with
+  `FindEmbedded("shaders/step.comp")` from `src/embedded.h`). New runtime files must be added to
+  `EMBED_FILES` in CMakeLists.txt. Nothing is loaded from disk, so the `.exe` runs from anywhere.
+- Windows: the `.exe` is static, stripped (Release), has no console window, imports only system DLLs, and
+  carries the icon as resource `GLFW_ICON` (GLFW uses it for the window). Linux sets the icon at runtime.
 - `./build/swarmalator --sanity [steps]` runs every preset headless and checks the sanity criteria below.
 - `--validate [steps]` (needs GL 4.3) runs CPU vs GPU from the same float-rounded state. Besides the
   200-step error it prints the 1-step error (the real model check, ~1e-7) and a float32 baseline
   (CPU rounded to float every step). Close encounters amplify rounding, so some seeds exceed 1e-3 at
   200 steps even for the baseline; those show as PASS* when within 10x of it. It also checks reduce.comp
   against a double computation over the same GPU state. `--cpu` forces the CPU sim (Phase 1 renderer).
-  Dev-only flags: `--seed S`, `--size WxH`, `--shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K]`
+  Dev-only flags: `--seed S`, `--size WxH`, `--shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F]`
   (`--shot` logs a `PERF:` line with FPS and GPU step time; `--n` is clamped to the N slider range).
 
 ## Model (must match the reference exactly)
@@ -113,7 +115,8 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   Groups: States (preset grid) · Coupling (J, K, σ) · Cursor (strength, radius) ·
   Simulation (N, Speed, Pause/Reset/Trails) · equation/citation footer.
 - Keys: Space pause · **Backspace reset · G trails** (moved off the reference's R / T, user decision) ·
-  F11 fullscreen · Q/W J+/− · E/R K+/− · T/Y σ+/− (one slider step, repeats while held).
+  F11 fullscreen · Q/W J+/− · E/R K+/− · T/Y σ+/− (one slider step, repeats while held) ·
+  P screenshot: the canvas only (no cursor/HUD/panel) as PNG in `screenshots/` next to the executable.
 - **Addition (user request, not in the reference):** zoom about the canvas center via mouse wheel over the
   canvas or +/− keys, 0 resets; 0.1×–10×. It multiplies `scale`, so dot size, cursor radius and the cursor's
   world mapping all follow it. The HUD shows the zoom when it isn't 1×.
@@ -145,7 +148,8 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
 4. **Scale**: shared-memory tiling, N slider up to ≥ 50,000 (log-ish mapping), HUD shows FPS,
    steps/frame and GPU step time. Adaptive substeps keep ≥ 60 FPS.
 5. **Polish**: trails via RenderTexture, keyboard shortcuts, F11, screenshot key (P),
-   app icon, static Release `.exe` for Windows.
+   app icon, static Release `.exe` for Windows. (Trails were already done in Phase 1; the user dislikes
+   them, so they stay as the existing off-by-default toggle with no further work.)
 
 ## Conventions
 

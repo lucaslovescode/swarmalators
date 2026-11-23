@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 
+#include "embedded.h"
 #include "model.h"
 #include "external/glad.h"  // raylib's GL loader (function pointers are exported by libraylib)
 #include "raylib.h"
@@ -17,32 +18,29 @@ constexpr int kResultVec4 = 3;   // reduce.comp result[] size
 constexpr double kTimerSmoothing = 0.2;
 constexpr long long kInitialRows = 8192;  // rows per frame before the first timer result at a new N
 
-unsigned int LoadCompute(const char* path) {
-    char* code = LoadFileText(path);
+// Shaders are compiled into the executable (src/embedded.h); `name` is e.g. "shaders/step.comp".
+unsigned int LoadCompute(const char* name) {
+    const char* code = EmbeddedText(name);
     if (!code) {
-        TraceLog(LOG_WARNING, "GPU: cannot read %s", path);
+        TraceLog(LOG_WARNING, "GPU: %s not embedded", name);
         return 0;
     }
     const unsigned int sh = rlCompileShader(code, RL_COMPUTE_SHADER);
-    UnloadFileText(code);
     if (!sh) return 0;
     const unsigned int prog = rlLoadComputeShaderProgram(sh);
     glDeleteShader(sh);  // the program keeps it alive
     return prog;
 }
 
-unsigned int LoadDraw(const char* vsPath, const char* fsPath) {
-    char* vs = LoadFileText(vsPath);
-    char* fs = LoadFileText(fsPath);
-    unsigned int prog = 0;
-    if (vs && fs) {
-        prog = rlLoadShaderCode(vs, fs);
-        if (prog == rlGetShaderIdDefault()) prog = 0;  // rlgl falls back to its default shader on failure
-    } else {
-        TraceLog(LOG_WARNING, "GPU: cannot read %s / %s", vsPath, fsPath);
+unsigned int LoadDraw(const char* vsName, const char* fsName) {
+    const char* vs = EmbeddedText(vsName);
+    const char* fs = EmbeddedText(fsName);
+    if (!vs || !fs) {
+        TraceLog(LOG_WARNING, "GPU: %s / %s not embedded", vsName, fsName);
+        return 0;
     }
-    if (vs) UnloadFileText(vs);
-    if (fs) UnloadFileText(fs);
+    unsigned int prog = rlLoadShaderCode(vs, fs);
+    if (prog == rlGetShaderIdDefault()) prog = 0;  // rlgl falls back to its default shader on failure
     return prog;
 }
 
@@ -76,17 +74,14 @@ void SimGPU::Release() {
     cur_ = 0;
 }
 
-bool SimGPU::Load(const char* shaderDir) {
+bool SimGPU::Load() {
     if (rlGetVersion() != RL_OPENGL_43) {
         TraceLog(LOG_WARNING, "GPU: OpenGL 4.3 context not available");
         return false;
     }
-    // std::string, not TextFormat: TextFormat reuses a small ring of static buffers, and
-    // `shaderDir` itself usually comes from one.
-    const std::string dir = shaderDir;
-    stepProg_ = LoadCompute((dir + "step.comp").c_str());
-    reduceProg_ = LoadCompute((dir + "reduce.comp").c_str());
-    drawProg_ = LoadDraw((dir + "points.vert").c_str(), (dir + "points.frag").c_str());
+    stepProg_ = LoadCompute("shaders/step.comp");
+    reduceProg_ = LoadCompute("shaders/reduce.comp");
+    drawProg_ = LoadDraw("shaders/points.vert", "shaders/points.frag");
     if (!stepProg_ || !reduceProg_ || !drawProg_) {
         TraceLog(LOG_WARNING, "GPU: shader load failed (step %u, reduce %u, draw %u)", stepProg_, reduceProg_,
                  drawProg_);

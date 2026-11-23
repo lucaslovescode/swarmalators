@@ -27,7 +27,39 @@ FetchContent_Declare(raygui
 
 FetchContent_MakeAvailable(raylib raygui)
 
-add_executable(swarmalator src/main.cpp src/sim_cpu.cpp src/sim_gpu.cpp src/ui.cpp)
+# Runtime data compiled into the executable (Phase 5: a single self-contained .exe).
+# Names are looked up with FindEmbedded("shaders/step.comp") etc.; see src/embedded.h.
+set(EMBED_FILES
+  shaders/step.comp
+  shaders/reduce.comp
+  shaders/points.vert
+  shaders/points.frag
+  assets/fonts/DejaVuSans.ttf
+  assets/fonts/DejaVuSans-Bold.ttf
+  assets/fonts/DejaVuSansMono.ttf
+  assets/icon.png)
+set(EMBED_ABS "")
+foreach(f IN LISTS EMBED_FILES)
+  list(APPEND EMBED_ABS ${CMAKE_SOURCE_DIR}/${f})
+endforeach()
+string(REPLACE ";" "," EMBED_ARG "${EMBED_FILES}")
+add_custom_command(
+  OUTPUT ${CMAKE_BINARY_DIR}/embedded_files.cpp
+  COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_BINARY_DIR}/embedded_files.cpp -DROOT=${CMAKE_SOURCE_DIR}
+          -DFILES=${EMBED_ARG} -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+  DEPENDS ${EMBED_ABS} ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+  COMMENT "Embedding shaders, fonts and icon"
+  VERBATIM)
+
+set(APP_SOURCES src/main.cpp src/sim_cpu.cpp src/sim_gpu.cpp src/ui.cpp ${CMAKE_BINARY_DIR}/embedded_files.cpp)
+if(WIN32)
+  # .exe icon; the resource name GLFW_ICON also makes GLFW use it for the window and taskbar
+  enable_language(RC)
+  file(WRITE ${CMAKE_BINARY_DIR}/app.rc "GLFW_ICON ICON \"${CMAKE_SOURCE_DIR}/assets/icon.ico\"\n")
+  list(APPEND APP_SOURCES ${CMAKE_BINARY_DIR}/app.rc)
+endif()
+add_executable(swarmalator ${APP_SOURCES})
+target_include_directories(swarmalator PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # raygui header, and raylib's src/ for external/glad.h (raw GL calls: glMemoryBarrier, queries, draws)
 target_include_directories(swarmalator SYSTEM PRIVATE ${raygui_SOURCE_DIR}/src ${raylib_SOURCE_DIR}/src)
 target_link_libraries(swarmalator PRIVATE raylib)
@@ -36,20 +68,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(swarmalator PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 endif()
 
-# Shaders and assets (fonts) are loaded at runtime from next to the executable. A separate
-# always-run target (not a POST_BUILD step), so editing a shader alone still updates the copy.
-add_custom_target(copy_runtime_files ALL
-  COMMAND ${CMAKE_COMMAND} -E copy_directory
-          ${CMAKE_SOURCE_DIR}/shaders $<TARGET_FILE_DIR:swarmalator>/shaders
-  COMMAND ${CMAKE_COMMAND} -E copy_directory
-          ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:swarmalator>/assets
-  COMMENT "Copying shaders/ and assets/ next to the executable")
-add_dependencies(swarmalator copy_runtime_files)
-
 if(WIN32)
   # Single self-contained .exe, no console window in Release, no MinGW DLLs to ship
   if(MINGW)
     target_link_options(swarmalator PRIVATE -static -static-libgcc -static-libstdc++)
+    if(CMAKE_BUILD_TYPE STREQUAL "Release")
+      target_link_options(swarmalator PRIVATE -s)  # strip symbols from the shipped .exe
+    endif()
   endif()
   if(CMAKE_BUILD_TYPE STREQUAL "Release")
     set_target_properties(swarmalator PROPERTIES WIN32_EXECUTABLE ON)

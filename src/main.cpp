@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <random>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "sim_cpu.h"
 #include "sim_gpu.h"
 #include "history.h"
+#include "embedded.h"
 #include "ui.h"
 
 namespace {
@@ -41,6 +43,7 @@ struct Args {
     int n = 0;  // dev: initial N override (0 = default)
     double zoom = 1.0;  // dev: initial zoom
     int rewindFrames = 0;  // dev: act as if ← is held for the last K frames of --shot
+    int screenshotAt = -1; // dev: act as if P is pressed at this frame
 };
 
 Args ParseArgs(int argc, char** argv) {
@@ -61,6 +64,7 @@ Args ParseArgs(int argc, char** argv) {
         else if (!std::strcmp(s, "--n")) a.n = std::atoi(next());
         else if (!std::strcmp(s, "--zoom")) a.zoom = std::atof(next());
         else if (!std::strcmp(s, "--rewind-frames")) a.rewindFrames = std::atoi(next());
+        else if (!std::strcmp(s, "--screenshot-at")) a.screenshotAt = std::atoi(next());
         else if (!std::strcmp(s, "--validate")) {
             a.validate = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') a.validateSteps = std::atoi(next());
@@ -73,7 +77,7 @@ Args ParseArgs(int argc, char** argv) {
                         "  --sanity [steps]  headless: run every preset at N=400 and check order parameters\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
-                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K]\n");
+                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F]\n");
             std::exit(0);
         }
     }
@@ -174,8 +178,8 @@ int RunValidate(const Args& args) {
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
     InitWindow(64, 64, "swarmalator validate");
     SimGPU gpu;
-    if (!gpu.Load(TextFormat("%sshaders/", GetApplicationDirectory()))) {
-        std::printf("validate: GPU simulation unavailable (needs OpenGL 4.3 + shaders/step.comp)\n");
+    if (!gpu.Load()) {
+        std::printf("validate: GPU simulation unavailable (needs OpenGL 4.3 and compiling shaders)\n");
         CloseWindow();
         return 2;
     }
@@ -381,6 +385,26 @@ void DrawDashedCircle(Vector2 c, float r, Color col) {
     }
 }
 
+constexpr double kToastSeconds = 2.5;
+
+// Save the canvas (simulation view, no panel/HUD) as a PNG in screenshots/ next to the
+// executable. Returns the path, or "" on failure.
+std::string SaveCanvasScreenshot(const RenderTexture2D& canvas) {
+    const std::string dir = std::string(GetApplicationDirectory()) + "screenshots";
+    if (!DirectoryExists(dir.c_str())) MakeDirectory(dir.c_str());
+    char stamp[32];
+    const std::time_t now = std::time(nullptr);
+    std::strftime(stamp, sizeof stamp, "%Y%m%d_%H%M%S", std::localtime(&now));
+    std::string path = dir + "/swarmalator_" + stamp + ".png";
+    for (int k = 2; FileExists(path.c_str()); k++) path = dir + "/swarmalator_" + stamp + "_" + std::to_string(k) + ".png";
+    Image img = LoadImageFromTexture(canvas.texture);
+    ImageFlipVertical(&img);                             // render textures are stored bottom-up
+    ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8);  // RT alpha isn't meaningful: save opaque
+    const bool ok = ExportImage(img, path.c_str());
+    UnloadImage(img);
+    return ok ? path : std::string();
+}
+
 double NowMs() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
@@ -404,13 +428,21 @@ int main(int argc, char** argv) {
         SetTargetFPS(hz > 0 ? hz : 60);  // the reference advances once per requestAnimationFrame
     }
 
+#if !defined(_WIN32)
+    // Window icon (on Windows the .exe's GLFW_ICON resource already provides it)
+    if (const EmbeddedFile* ic = FindEmbedded("assets/icon.png")) {
+        Image icon = LoadImageFromMemory(".png", ic->data, (int)ic->size);
+        SetWindowIcon(icon);
+        UnloadImage(icon);
+    }
+#endif
     UiInit();
     const HueLut lut;
     const Texture2D dotTex = UiDiscTexture();
 
     // GPU simulation unless --cpu or compute shaders are unavailable (then the CPU reference runs).
     SimGPU gpu;
-    const bool useGpu = !args.cpu && gpu.Load(TextFormat("%sshaders/", GetApplicationDirectory()));
+    const bool useGpu = !args.cpu && gpu.Load();
     TraceLog(LOG_INFO, "SIM: %s simulation", useGpu ? "GPU (compute shader)" : "CPU (reference)");
 
     UiState ui;
@@ -475,6 +507,9 @@ int main(int argc, char** argv) {
     bool captured = false;   // pointer capture: a press on the canvas keeps the cursor active while dragging
     bool cursorHidden = false;
     HudValues hud;
+    bool screenshotPending = false;
+    std::string toast;      // short status message over the canvas (e.g. screenshot saved)
+    double toastUntil = 0;
     double zoom = std::clamp(args.zoom, model::kZoomMin, model::kZoomMax);  // view zoom, about the canvas center
     long frame = 0;
     GpuStats gpuStats;  // COM + order parameters from reduce.comp, 1–2 frames old
@@ -524,6 +559,7 @@ int main(int argc, char** argv) {
         // Reset / trails moved off R / T (the reference's keys) to make room for the K and σ keys
         if (IsKeyPressed(KEY_BACKSPACE)) init();
         if (IsKeyPressed(KEY_G)) ui.trails = !ui.trails;
+        if (IsKeyPressed(KEY_P) || frame == args.screenshotAt) screenshotPending = true;  // captured below, without the cursor
         // Parameter stepping, one slider step per press, repeating while held:
         // Q/W J+/−, E/R K+/−, T/Y σ+/−
         bool keySigma = false;
@@ -619,7 +655,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (cursor.active) {
+        if (cursor.active && !screenshotPending) {
             const Vector2 c = {lastPX, lastPY};
             const float rr = (float)(ui.P.R * scale);
             DrawCircleGradient((int)c.x, (int)c.y, rr * model::kCursorGlowRadius, {143, 180, 255, 36},
@@ -628,6 +664,14 @@ int main(int argc, char** argv) {
             DrawCircleV(c, model::kCursorDotPx, pal::fg);
         }
         EndTextureMode();
+        if (screenshotPending) {
+            screenshotPending = false;
+            const std::string path = SaveCanvasScreenshot(canvas);
+            // relative to the executable's folder; the full path is in the log
+            toast = path.empty() ? "Screenshot failed" : std::string("Saved screenshots/") + GetFileName(path.c_str());
+            if (!path.empty()) TraceLog(LOG_INFO, "SCREENSHOT: %s", path.c_str());
+            toastUntil = GetTime() + kToastSeconds;
+        }
 
         // --- compose the frame ---
         BeginDrawing();
@@ -656,6 +700,7 @@ int main(int argc, char** argv) {
             perfSteps = 0; perfFrames = 0; perfT0 = now;
         }
         hud.zoom = zoom;
+        if (GetTime() < toastUntil) UiToast({0, 0, (float)W, (float)H}, toast.c_str());
         UiHud({0, 0, (float)W, (float)H}, hud);
 
         ui.histCount = hist.Count();

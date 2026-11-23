@@ -23,8 +23,8 @@ public:
     SimGPU(const SimGPU&) = delete;
     SimGPU& operator=(const SimGPU&) = delete;
 
-    // Compile all shaders from `shaderDir` (with trailing slash). False if unavailable.
-    bool Load(const char* shaderDir);
+    // Compile the embedded shaders (see src/embedded.h). False if GL 4.3 or compilation fails.
+    bool Load();
     bool Loaded() const { return stepProg_ != 0; }
 
     // Upload the full state (positions, phases, ω) from the CPU sim, reallocating for its N.

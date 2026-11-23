@@ -47,6 +47,7 @@ void UiInit();    // after InitWindow: loads fonts and applies the raygui style
 void UiUnload();
 UiActions UiPanel(Rectangle area, UiState& s);
 void UiHud(Rectangle canvas, const HudValues& h);
+void UiToast(Rectangle canvas, const char* msg);  // small status box, top-left of the canvas
 Texture2D UiDiscTexture();  // shared anti-aliased disc sprite (owned by the UI)
 // Step J ('J'), K ('K') or σ ('S') by one slider step (dir = ±1), same as its − / + buttons.
 // Returns true if the value changed.

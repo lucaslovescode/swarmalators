@@ -1,3 +1,5 @@
 build*/
 .cache/
 *.png
+!assets/**/*.png
+!assets/*.png
