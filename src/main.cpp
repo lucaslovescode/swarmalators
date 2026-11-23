@@ -37,6 +37,7 @@ struct Args {
     bool shotCursor = false;
     bool shotTrails = false;
     int winW = 1280, winH = 800;
+    int n = 0;  // dev: initial N override (0 = default)
 };
 
 Args ParseArgs(int argc, char** argv) {
@@ -54,6 +55,7 @@ Args ParseArgs(int argc, char** argv) {
         else if (!std::strcmp(s, "--cursor")) a.shotCursor = true;
         else if (!std::strcmp(s, "--trails")) a.shotTrails = true;
         else if (!std::strcmp(s, "--size")) std::sscanf(next(), "%dx%d", &a.winW, &a.winH);
+        else if (!std::strcmp(s, "--n")) a.n = std::atoi(next());
         else if (!std::strcmp(s, "--validate")) {
             a.validate = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') a.validateSteps = std::atoi(next());
@@ -66,7 +68,7 @@ Args ParseArgs(int argc, char** argv) {
                         "  --sanity [steps]  headless: run every preset at N=400 and check order parameters\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
-                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails]\n");
+                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N]\n");
             std::exit(0);
         }
     }
@@ -132,8 +134,26 @@ int RunSanity(const Args& args) {
 constexpr double kValidateTol = 1e-3;      // CLAUDE.md: expect < 1e-3 after 200 steps
 constexpr double kOneStepTol = 1e-5;       // after 1 step only float rounding (~1e-7) separates them
 constexpr double kFloatLimitedFactor = 10; // GPU error within 10x of the float-rounding baseline
+constexpr double kReduceTol = 1e-4;        // reduce.comp float sums vs double (values are O(1))
 
 struct MaxErr { double x = 0, th = 0; };
+
+// Reference diagnostics (double) over a GPU state array, to check reduce.comp.
+GpuStats StatsFromState(const std::vector<float>& s, int N) {
+    GpuStats st;
+    for (int i = 0; i < N; i++) { st.comX += s[4 * i]; st.comY += s[4 * i + 1]; }
+    st.comX /= N; st.comY /= N;
+    double pr = 0, pi = 0, mr = 0, mi = 0, sr = 0, si = 0;
+    for (int i = 0; i < N; i++) {
+        const double th = s[4 * i + 2];
+        const double phi = std::atan2(s[4 * i + 1] - st.comY, s[4 * i] - st.comX);
+        pr += std::cos(phi + th); pi += std::sin(phi + th);
+        mr += std::cos(phi - th); mi += std::sin(phi - th);
+        sr += std::cos(th); si += std::sin(th);
+    }
+    st.op.Splus = std::hypot(pr, pi) / N; st.op.Sminus = std::hypot(mr, mi) / N; st.op.R = std::hypot(sr, si) / N;
+    return st;
+}
 
 // Max |Δx| (over x and y) and |Δθ| (mod 2π: the GPU wraps θ, the CPU reference doesn't)
 MaxErr Compare(const std::vector<float>& g, const SimCPU& ref) {
@@ -171,6 +191,7 @@ int RunValidate(const Args& args) {
     std::printf("%-24s %5s   %9s   %10s %10s   %10s %10s   %s\n", "case", "N", "1-step", "max|dx|",
                 "max|dth|", "base|dx|", "base|dth|", "result");
     bool allOk = true, anyLimited = false;
+    double reduceErr = 0;  // reduce.comp vs double reference over the same GPU state
     std::vector<float> g;
     for (size_t c = 0; c < cases.size(); c++) {
         const Case& k = cases[c];
@@ -201,6 +222,19 @@ int RunValidate(const Args& args) {
             b.x = std::max({b.x, std::fabs(base.x()[i] - cpu.x()[i]), std::fabs(base.y()[i] - cpu.y()[i])});
             b.th = std::max(b.th, std::fabs(std::remainder(base.theta()[i] - cpu.theta()[i], kTau)));
         }
+        {
+            gpu.Reduce();
+            gpu.Finish();
+            GpuStats got;
+            if (!gpu.Stats(got)) {
+                reduceErr = 1e9;
+            } else {
+                const GpuStats want = StatsFromState(g, k.N);
+                reduceErr = std::max({reduceErr, std::fabs(got.comX - want.comX), std::fabs(got.comY - want.comY),
+                                      std::fabs(got.op.Splus - want.op.Splus),
+                                      std::fabs(got.op.Sminus - want.op.Sminus), std::fabs(got.op.R - want.op.R)});
+            }
+        }
         const bool stepOk = e1.x < kOneStepTol && e1.th < kOneStepTol;
         const bool strict = e.x < kValidateTol && e.th < kValidateTol;
         const bool limited = !strict &&
@@ -213,6 +247,10 @@ int RunValidate(const Args& args) {
                     !ok ? "FAIL" : strict ? "PASS" : "PASS*");
         allOk = allOk && ok;
     }
+    const bool reduceOk = reduceErr < kReduceTol;
+    std::printf("\nreduce.comp vs double reference (COM, S+, S-, R), all cases: max error %.2e  %s\n", reduceErr,
+                reduceOk ? "PASS" : "FAIL");
+    allOk = allOk && reduceOk;
     if (anyLimited)
         std::printf("\nPASS* = above %.0e, but within %.0fx of the float32 baseline: the dynamics amplify\n"
                     "rounding (close encounters), not a model mismatch. The 1-step error is the model check.\n",
@@ -220,38 +258,6 @@ int RunValidate(const Args& args) {
     std::printf("\n%s\n", allOk ? "GPU matches the CPU reference." : "GPU/CPU mismatch above tolerance.");
     CloseWindow();
     return allOk ? 0 : 1;
-}
-
-// COM and order parameters from a float state array (x, y, θ, ω per agent).
-void ComFromState(const std::vector<float>& s, int N, double& mx, double& my) {
-    mx = 0; my = 0;
-    for (int i = 0; i < N; i++) { mx += s[4 * i]; my += s[4 * i + 1]; }
-    if (N > 0) { mx /= N; my /= N; }
-}
-
-OrderParams OrderFromState(const std::vector<float>& s, int N) {
-    double mx, my;
-    ComFromState(s, N, mx, my);
-    double pr = 0, pi = 0, mr = 0, mi = 0, sr = 0, si = 0;
-    for (int i = 0; i < N; i++) {
-        const double th = s[4 * i + 2];
-        const double phi = std::atan2(s[4 * i + 1] - my, s[4 * i] - mx);
-        pr += std::cos(phi + th); pi += std::sin(phi + th);
-        mr += std::cos(phi - th); mi += std::sin(phi - th);
-        sr += std::cos(th); si += std::sin(th);
-    }
-    OrderParams o;
-    if (N > 0) { o.Splus = std::hypot(pr, pi) / N; o.Sminus = std::hypot(mr, mi) / N; o.R = std::hypot(sr, si) / N; }
-    return o;
-}
-
-void StateFromCpu(const SimCPU& cpu, std::vector<float>& s) {
-    const int N = cpu.N();
-    s.resize(4 * (size_t)N);
-    for (int i = 0; i < N; i++) {
-        s[4 * i] = (float)cpu.x()[i]; s[4 * i + 1] = (float)cpu.y()[i];
-        s[4 * i + 2] = (float)cpu.theta()[i]; s[4 * i + 3] = (float)cpu.omega()[i];
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -344,6 +350,7 @@ int main(int argc, char** argv) {
         ui.P.K = model::kPresets[args.shotPreset].K;
     }
     ui.trails = args.shotTrails;
+    if (args.n > 0) ui.P.N = args.n;
     double camX = 0, camY = 0;
     auto init = [&]() {
         sim.init((int)ui.P.N, ui.P.S);
@@ -362,9 +369,9 @@ int main(int argc, char** argv) {
     bool cursorHidden = false;
     HudValues hud;
     long frame = 0;
-    std::vector<float> state;  // current state for drawing (Phase 2: read back from the GPU)
-    auto fetchState = [&]() { if (useGpu) gpu.Readback(state); else StateFromCpu(sim, state); };
-    fetchState();
+    GpuStats gpuStats;  // COM + order parameters from reduce.comp, 1–2 frames old
+    int lastSteps = 0;
+    double shotT0 = 0;
 
     while (!WindowShouldClose()) {
         // --- layout ---
@@ -393,15 +400,16 @@ int main(int argc, char** argv) {
 
         // --- keyboard ---
         if (IsKeyPressed(KEY_SPACE)) ui.paused = !ui.paused;
-        if (IsKeyPressed(KEY_R)) { init(); fetchState(); }
+        if (IsKeyPressed(KEY_R)) init();
         if (IsKeyPressed(KEY_T)) ui.trails = !ui.trails;
         if (IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();
         if (IsKeyPressed(KEY_ESCAPE) && IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE)) ToggleBorderlessWindowed();
 
         // --- camera follows the center of mass ---
         {
-            double mx, my;
-            ComFromState(state, (int)(state.size() / 4), mx, my);
+            double mx = camX, my = camY;
+            if (!useGpu) sim.centerOfMass(mx, my);
+            else if (gpu.Stats(gpuStats)) { mx = gpuStats.comX; my = gpuStats.comY; }
             camX += (mx - camX) * model::kCamFollow;
             camY += (my - camY) * model::kCamFollow;
         }
@@ -412,7 +420,13 @@ int main(int argc, char** argv) {
         if (!ui.paused) {
             const int want = std::max(1, (int)std::lround(model::kStepsPerSpeed * ui.P.V));
             if (useGpu) {
-                gpu.Step(want, model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor);
+                // Same 12 ms budget as the reference, measured on the GPU: the reference runs steps
+                // until the elapsed time exceeds the budget, i.e. floor(budget / perStep) + 1 of them.
+                int steps = want;
+                const double perStep = gpu.StepMs();
+                if (perStep > 0) steps = std::min(want, (int)(model::kStepBudgetMs / perStep) + 1);
+                gpu.Step(steps, model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor);
+                lastSteps = steps;
             } else {
                 const double t0 = NowMs();
                 for (int k = 0; k < want; k++) {
@@ -421,7 +435,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        fetchState();
+        if (useGpu) gpu.Reduce();  // COM + order parameters of this frame's state, read back later
 
         // --- draw the canvas (trails fade instead of clearing) ---
         BeginTextureMode(canvas);
@@ -431,17 +445,23 @@ int main(int argc, char** argv) {
             ClearBackground(pal::bg);
         }
         {
-            const int N = (int)(state.size() / 4);
+            const int N = useGpu ? gpu.N() : sim.N();
             const double rad = std::clamp(scale * model::kDotScale * std::sqrt(model::kDotRefN / N),
                                           model::kDotMinPx, model::kDotMaxPx);
-            const Rectangle src = {0, 0, (float)dotTex.width, (float)dotTex.height};
-            const float d = (float)(2 * rad);
-            for (int i = 0; i < N; i++) {
-                const double sx = W / 2.0 + (state[4 * i] - camX) * scale;
-                const double sy = H / 2.0 + (state[4 * i + 1] - camY) * scale;
-                if (sx < -10 || sy < -10 || sx > W + 10 || sy > H + 10) continue;
-                DrawTexturePro(dotTex, src, {(float)(sx - rad), (float)(sy - rad), d, d}, {0, 0}, 0,
-                               PhaseColor(lut, state[4 * i + 2]));
+            if (useGpu) {
+                gpu.Draw(camX, camY, scale, W, H, rad);  // straight from the state SSBO
+            } else {
+                const auto& X = sim.x();
+                const auto& Y = sim.y();
+                const auto& TH = sim.theta();
+                const Rectangle src = {0, 0, (float)dotTex.width, (float)dotTex.height};
+                const float d = (float)(2 * rad);
+                for (int i = 0; i < N; i++) {
+                    const double sx = W / 2.0 + (X[i] - camX) * scale, sy = H / 2.0 + (Y[i] - camY) * scale;
+                    if (sx < -10 || sy < -10 || sx > W + 10 || sy > H + 10) continue;
+                    DrawTexturePro(dotTex, src, {(float)(sx - rad), (float)(sy - rad), d, d}, {0, 0}, 0,
+                                   PhaseColor(lut, TH[i]));
+                }
             }
         }
         if (cursor.active) {
@@ -463,9 +483,14 @@ int main(int argc, char** argv) {
         DrawTextureRec(canvas.texture, {0, 0, (float)W, (float)-H}, {0, 0}, WHITE);
         EndBlendMode();
 
+        if (frame == 0) shotT0 = GetTime();
         if (++frame % model::kHudEveryFrames == 0) {
-            const OrderParams o = OrderFromState(state, (int)(state.size() / 4));
-            hud = {true, o.Splus, o.Sminus, o.R};
+            if (!useGpu) {
+                const OrderParams o = sim.orderParams();
+                hud = {true, o.Splus, o.Sminus, o.R};
+            } else if (gpu.Stats(gpuStats)) {
+                hud = {true, gpuStats.op.Splus, gpuStats.op.Sminus, gpuStats.op.R};
+            }
         }
         UiHud({0, 0, (float)W, (float)H}, hud);
 
@@ -473,6 +498,10 @@ int main(int argc, char** argv) {
         EndDrawing();
 
         if (!args.shot.empty() && frame == args.shotFrames) {
+            const double secs = GetTime() - shotT0;
+            TraceLog(LOG_INFO, "PERF: N=%d, %ld frames in %.2fs = %.1f FPS, GPU step %.3f ms, last frame %d steps",
+                     useGpu ? gpu.N() : sim.N(), frame - 1, secs, (frame - 1) / secs, useGpu ? gpu.StepMs() : 0.0,
+                     lastSteps);
             // Not LoadImageFromScreen(): it scales by the DPI factor and over-reads on scaled displays.
             const int rw = GetRenderWidth(), rh = GetRenderHeight();
             Image img = {rlReadScreenPixels(rw, rh), rw, rh, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
@@ -486,7 +515,6 @@ int main(int argc, char** argv) {
         if (act.toggleTrails) ui.trails = !ui.trails;
         if (act.reinit || act.reset) {
             init();
-            fetchState();
         } else if (act.refreq) {
             sim.setFreqs(ui.P.S);  // draws new ω (and, in CPU mode, applies it)
             if (useGpu) gpu.SetOmega(sim.omega());

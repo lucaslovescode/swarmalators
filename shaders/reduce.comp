@@ -1,0 +1,80 @@
+#version 430
+// Center of mass + order parameters (CLAUDE.md "Diagnostics"; reference orderParams()).
+// Run as four dispatches with a storage barrier between them:
+//   pass 0 (ceil(N/256) groups): partial[g].A = Σ (x, y)
+//   pass 1 (1 group):            result[0]    = (COM x, COM y, 0, 0)
+//   pass 2 (ceil(N/256) groups): partial[g].A = Σ (Re, Im e^{i(φ+θ)}, Re, Im e^{i(φ−θ)})
+//                                partial[g].B = Σ (cos θ, sin θ, 0, 0)   with φ about the COM
+//   pass 3 (1 group):            result[1] = ΣA / N, result[2] = ΣB / N
+// The CPU takes the magnitudes: S+ = |result[1].xy|, S− = |result[1].zw|, R = |result[2].xy|.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer State { vec4 state[]; };
+layout(std430, binding = 2) buffer Partials { vec4 partial[]; };  // 2 per group: A, B
+layout(std430, binding = 3) buffer Result { vec4 result[]; };     // 3 vec4
+
+uniform int uN;
+uniform int uPass;
+uniform int uGroups;  // number of partials (passes 1 and 3)
+
+shared vec4 sA[256];
+shared vec4 sB[256];
+
+void reduceShared(uint t) {
+    for (uint stride = 128u; stride > 0u; stride >>= 1) {
+        barrier();
+        if (t < stride) {
+            sA[t] += sA[t + stride];
+            sB[t] += sB[t + stride];
+        }
+    }
+    barrier();
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    int i = int(gl_GlobalInvocationID.x);
+    vec4 a = vec4(0.0), b = vec4(0.0);
+
+    if (uPass == 0 || uPass == 2) {
+        if (i < uN) {
+            vec4 s = state[i];
+            if (uPass == 0) {
+                a = vec4(s.xy, 0.0, 0.0);
+            } else {
+                vec2 d = s.xy - result[0].xy;
+                float len = length(d);
+                vec2 e = len > 0.0 ? d / len : vec2(1.0, 0.0);  // e^{iφ}; atan2(0, 0) = 0
+                float c = cos(s.z), sn = sin(s.z);
+                a = vec4(e.x * c - e.y * sn, e.y * c + e.x * sn,   // e^{i(φ+θ)}
+                         e.x * c + e.y * sn, e.y * c - e.x * sn);  // e^{i(φ−θ)}
+                b = vec4(c, sn, 0.0, 0.0);
+            }
+        }
+        sA[t] = a;
+        sB[t] = b;
+        reduceShared(t);
+        if (t == 0u) {
+            partial[2u * g] = sA[0];
+            partial[2u * g + 1u] = sB[0];
+        }
+    } else {  // passes 1 and 3: a single group folds the partials
+        for (int k = int(t); k < uGroups; k += 256) {
+            a += partial[2 * k];
+            b += partial[2 * k + 1];
+        }
+        sA[t] = a;
+        sB[t] = b;
+        reduceShared(t);
+        if (t == 0u) {
+            float invN = 1.0 / float(max(uN, 1));
+            if (uPass == 1) {
+                result[0] = vec4(sA[0].xy * invN, 0.0, 0.0);
+            } else {
+                result[1] = sA[0] * invN;
+                result[2] = sB[0] * invN;
+            }
+        }
+    }
+}

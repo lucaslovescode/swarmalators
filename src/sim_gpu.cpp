@@ -1,6 +1,8 @@
 #include "sim_gpu.h"
 
+#include <cmath>
 #include <cstring>
+#include <string>
 
 #include "external/glad.h"  // raylib's GL loader (function pointers are exported by libraylib)
 #include "raylib.h"
@@ -8,7 +10,9 @@
 
 namespace {
 
-constexpr int kLocalSize = 256;  // must match local_size_x in step.comp
+constexpr int kLocalSize = 256;  // must match local_size_x in step.comp / reduce.comp
+constexpr int kResultVec4 = 3;   // reduce.comp result[] size
+constexpr double kTimerSmoothing = 0.2;
 
 unsigned int LoadCompute(const char* path) {
     char* code = LoadFileText(path);
@@ -24,6 +28,23 @@ unsigned int LoadCompute(const char* path) {
     return prog;
 }
 
+unsigned int LoadDraw(const char* vsPath, const char* fsPath) {
+    char* vs = LoadFileText(vsPath);
+    char* fs = LoadFileText(fsPath);
+    unsigned int prog = 0;
+    if (vs && fs) {
+        prog = rlLoadShaderCode(vs, fs);
+        if (prog == rlGetShaderIdDefault()) prog = 0;  // rlgl falls back to its default shader on failure
+    } else {
+        TraceLog(LOG_WARNING, "GPU: cannot read %s / %s", vsPath, fsPath);
+    }
+    if (vs) UnloadFileText(vs);
+    if (fs) UnloadFileText(fs);
+    return prog;
+}
+
+unsigned Groups(int n) { return (unsigned)((n + kLocalSize - 1) / kLocalSize); }
+
 }  // namespace
 
 const char* GpuDescription() {
@@ -32,12 +53,21 @@ const char* GpuDescription() {
 
 SimGPU::~SimGPU() {
     Release();
-    if (stepProg_) rlUnloadShaderProgram(stepProg_);
+    for (auto& s : ring_) {
+        if (s.fence) glDeleteSync((GLsync)s.fence);
+        if (s.result) rlUnloadShaderBuffer(s.result);
+    }
+    for (auto& t : timers_)
+        if (t.query) glDeleteQueries(1, &t.query);
+    if (vao_) rlUnloadVertexArray(vao_);
+    for (unsigned int p : {stepProg_, reduceProg_, drawProg_})
+        if (p) rlUnloadShaderProgram(p);
 }
 
 void SimGPU::Release() {
     for (auto& b : buf_)
         if (b) { rlUnloadShaderBuffer(b); b = 0; }
+    if (partials_) { rlUnloadShaderBuffer(partials_); partials_ = 0; }
     n_ = 0;
     cur_ = 0;
 }
@@ -47,8 +77,19 @@ bool SimGPU::Load(const char* shaderDir) {
         TraceLog(LOG_WARNING, "GPU: OpenGL 4.3 context not available");
         return false;
     }
-    stepProg_ = LoadCompute(TextFormat("%sstep.comp", shaderDir));
-    if (!stepProg_) return false;
+    // std::string, not TextFormat: TextFormat reuses a small ring of static buffers, and
+    // `shaderDir` itself usually comes from one.
+    const std::string dir = shaderDir;
+    stepProg_ = LoadCompute((dir + "step.comp").c_str());
+    reduceProg_ = LoadCompute((dir + "reduce.comp").c_str());
+    drawProg_ = LoadDraw((dir + "points.vert").c_str(), (dir + "points.frag").c_str());
+    if (!stepProg_ || !reduceProg_ || !drawProg_) {
+        TraceLog(LOG_WARNING, "GPU: shader load failed (step %u, reduce %u, draw %u)", stepProg_, reduceProg_,
+                 drawProg_);
+        for (unsigned int* p : {&stepProg_, &reduceProg_, &drawProg_})
+            if (*p) { rlUnloadShaderProgram(*p); *p = 0; }
+        return false;
+    }
     locN_ = rlGetLocationUniform(stepProg_, "uN");
     locDt_ = rlGetLocationUniform(stepProg_, "uDt");
     locJ_ = rlGetLocationUniform(stepProg_, "uJ");
@@ -57,6 +98,17 @@ bool SimGPU::Load(const char* shaderDir) {
     locR_ = rlGetLocationUniform(stepProg_, "uR");
     locMouse_ = rlGetLocationUniform(stepProg_, "uMouse");
     locCursorOn_ = rlGetLocationUniform(stepProg_, "uCursorOn");
+    rlocN_ = rlGetLocationUniform(reduceProg_, "uN");
+    rlocPass_ = rlGetLocationUniform(reduceProg_, "uPass");
+    rlocGroups_ = rlGetLocationUniform(reduceProg_, "uGroups");
+    dlocCam_ = rlGetLocationUniform(drawProg_, "uCam");
+    dlocScale_ = rlGetLocationUniform(drawProg_, "uScale");
+    dlocView_ = rlGetLocationUniform(drawProg_, "uView");
+    dlocRadius_ = rlGetLocationUniform(drawProg_, "uRadius");
+
+    vao_ = rlLoadVertexArray();  // empty VAO: core profile needs one bound to draw
+    for (auto& s : ring_) s.result = rlLoadShaderBuffer(kResultVec4 * 4 * sizeof(float), nullptr, RL_DYNAMIC_READ);
+    for (auto& t : timers_) glGenQueries(1, &t.query);
     return true;
 }
 
@@ -72,10 +124,13 @@ void SimGPU::Upload(const SimCPU& cpu) {
     if (N != n_) {
         Release();
         for (auto& b : buf_) b = rlLoadShaderBuffer((unsigned)(data.size() * sizeof(float)), nullptr, RL_DYNAMIC_COPY);
+        partials_ = rlLoadShaderBuffer(Groups(N) * 2 * 4 * sizeof(float), nullptr, RL_DYNAMIC_COPY);
         n_ = N;
     }
     cur_ = 0;
     rlUpdateShaderBuffer(buf_[cur_], data.data(), (unsigned)(data.size() * sizeof(float)), 0);
+    generation_++;
+    statsValid_ = false;
 }
 
 void SimGPU::SetOmega(const std::vector<double>& w) {
@@ -87,6 +142,11 @@ void SimGPU::SetOmega(const std::vector<double>& w) {
 
 void SimGPU::Step(int steps, double dt, double J, double K, double F, double R, const CursorInput& c) {
     if (!stepProg_ || n_ == 0 || steps <= 0) return;
+    PollTimers();
+    Timer& tm = timers_[timerNext_];
+    const bool timing = tm.query && !tm.pending;
+    if (timing) glBeginQuery(GL_TIME_ELAPSED, tm.query);
+
     rlEnableShader(stepProg_);
     const float fdt = (float)dt, fJ = (float)J, fK = (float)K, fF = (float)F, fR = (float)R;
     const float mouse[2] = {(float)c.x, (float)c.y};
@@ -99,16 +159,44 @@ void SimGPU::Step(int steps, double dt, double J, double K, double F, double R, 
     rlSetUniform(locR_, &fR, RL_SHADER_UNIFORM_FLOAT, 1);
     rlSetUniform(locMouse_, mouse, RL_SHADER_UNIFORM_VEC2, 1);
     rlSetUniform(locCursorOn_, &on, RL_SHADER_UNIFORM_INT, 1);
-    const unsigned groups = (unsigned)((n_ + kLocalSize - 1) / kLocalSize);
     for (int s = 0; s < steps; s++) {
         rlBindShaderBuffer(buf_[cur_], 0);
         rlBindShaderBuffer(buf_[1 - cur_], 1);
-        rlComputeShaderDispatch(groups, 1, 1);
-        // Make this step's writes visible to the next dispatch (and to later SSBO reads).
+        rlComputeShaderDispatch(Groups(n_), 1, 1);
+        // Make this step's writes visible to the next dispatch, the reduction and the draw.
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
         cur_ = 1 - cur_;
     }
     rlDisableShader();
+
+    if (timing) {
+        glEndQuery(GL_TIME_ELAPSED);
+        tm.steps = steps;
+        tm.pending = true;
+        timerNext_ = (timerNext_ + 1) % kRing;
+    }
+}
+
+void SimGPU::PollTimers() {
+    for (auto& t : timers_) {
+        if (!t.pending) continue;
+        GLint available = 0;
+        glGetQueryObjectiv(t.query, GL_QUERY_RESULT_AVAILABLE, &available);
+        if (!available) continue;
+        GLuint64 ns = 0;
+        glGetQueryObjectui64v(t.query, GL_QUERY_RESULT, &ns);
+        t.pending = false;
+        if (ns == 0 || t.steps <= 0) continue;
+        const double ms = (double)ns * 1e-6 / t.steps;
+        stepMs_ = stepMs_ > 0 ? stepMs_ + (ms - stepMs_) * kTimerSmoothing : ms;
+    }
+}
+
+void SimGPU::Finish() { glFinish(); }
+
+double SimGPU::StepMs() {
+    PollTimers();
+    return stepMs_;
 }
 
 void SimGPU::Readback(std::vector<float>& out) const {
@@ -116,4 +204,75 @@ void SimGPU::Readback(std::vector<float>& out) const {
     if (n_ == 0) return;
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     rlReadShaderBuffer(buf_[cur_], out.data(), (unsigned)(out.size() * sizeof(float)), 0);
+}
+
+void SimGPU::Reduce() {
+    if (!reduceProg_ || n_ == 0) return;
+    Slot& slot = ring_[ringNext_];
+    if (slot.fence) { glDeleteSync((GLsync)slot.fence); slot.fence = nullptr; }  // unread: superseded
+
+    const int groups = (int)Groups(n_);
+    rlEnableShader(reduceProg_);
+    rlSetUniform(rlocN_, &n_, RL_SHADER_UNIFORM_INT, 1);
+    rlSetUniform(rlocGroups_, &groups, RL_SHADER_UNIFORM_INT, 1);
+    rlBindShaderBuffer(buf_[cur_], 0);
+    rlBindShaderBuffer(partials_, 2);
+    rlBindShaderBuffer(slot.result, 3);
+    for (int pass = 0; pass < 4; pass++) {
+        rlSetUniform(rlocPass_, &pass, RL_SHADER_UNIFORM_INT, 1);
+        rlComputeShaderDispatch((pass == 0 || pass == 2) ? (unsigned)groups : 1u, 1, 1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    }
+    rlDisableShader();
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);  // for the later glGetBufferSubData
+    slot.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    slot.generation = generation_;
+    ringNext_ = (ringNext_ + 1) % kRing;
+}
+
+bool SimGPU::Stats(GpuStats& out) {
+    // Newest finished slot wins; older ones are superseded. Never waits on the GPU.
+    for (int k = 1; k <= kRing; k++) {
+        Slot& s = ring_[(ringNext_ - k + kRing) % kRing];
+        if (!s.fence) continue;
+        const GLenum st = glClientWaitSync((GLsync)s.fence, 0, 0);
+        if (st != GL_ALREADY_SIGNALED && st != GL_CONDITION_SATISFIED) continue;
+        float r[kResultVec4 * 4];
+        rlReadShaderBuffer(s.result, r, sizeof(r), 0);
+        const bool current = s.generation == generation_;
+        for (int j = k; j <= kRing; j++) {  // drop this and everything older
+            Slot& o = ring_[(ringNext_ - j + kRing) % kRing];
+            if (o.fence) { glDeleteSync((GLsync)o.fence); o.fence = nullptr; }
+        }
+        if (!current) break;
+        stats_.comX = r[0];
+        stats_.comY = r[1];
+        stats_.op.Splus = std::hypot(r[4], r[5]);
+        stats_.op.Sminus = std::hypot(r[6], r[7]);
+        stats_.op.R = std::hypot(r[8], r[9]);
+        statsValid_ = true;
+        break;
+    }
+    out = stats_;
+    return statsValid_;
+}
+
+void SimGPU::Draw(double camX, double camY, double scale, int W, int H, double radiusPx) {
+    if (!drawProg_ || n_ == 0) return;
+    rlDrawRenderBatchActive();  // flush raylib's queued 2D draws (e.g. the trail fade) first
+    rlEnableShader(drawProg_);
+    const float cam[2] = {(float)camX, (float)camY};
+    const float view[2] = {(float)W, (float)H};
+    const float fs = (float)scale, fr = (float)radiusPx;
+    rlSetUniform(dlocCam_, cam, RL_SHADER_UNIFORM_VEC2, 1);
+    rlSetUniform(dlocScale_, &fs, RL_SHADER_UNIFORM_FLOAT, 1);
+    rlSetUniform(dlocView_, view, RL_SHADER_UNIFORM_VEC2, 1);
+    rlSetUniform(dlocRadius_, &fr, RL_SHADER_UNIFORM_FLOAT, 1);
+    rlBindShaderBuffer(buf_[cur_], 0);
+    rlEnableVertexArray(vao_);
+    rlDisableBackfaceCulling();  // quad winding flips with the y-down mapping
+    glDrawArrays(GL_TRIANGLES, 0, 6 * n_);
+    rlEnableBackfaceCulling();
+    rlDisableVertexArray();
+    rlDisableShader();
 }

@@ -1,5 +1,8 @@
-// GPU simulation: SSBO state (one vec4 x, y, θ, ω per agent) in ping-pong buffers, stepped by
-// shaders/step.comp. Requires an OpenGL 4.3 context (raylib built with OPENGL_VERSION=4.3).
+// GPU simulation: SSBO state (one vec4 x, y, θ, ω per agent) in ping-pong buffers.
+//   shaders/step.comp    integration step
+//   shaders/reduce.comp  COM + order parameters, read back with ≥1 frame lag (fenced ring)
+//   shaders/points.*     draws the agents straight from the state SSBO
+// Requires an OpenGL 4.3 context (raylib built with OPENGL_VERSION=4.3).
 #pragma once
 #include <vector>
 
@@ -8,6 +11,11 @@
 // "renderer | version" of the current GL context, for logs.
 const char* GpuDescription();
 
+struct GpuStats {
+    double comX = 0, comY = 0;
+    OrderParams op;
+};
+
 class SimGPU {
 public:
     SimGPU() = default;
@@ -15,7 +23,7 @@ public:
     SimGPU(const SimGPU&) = delete;
     SimGPU& operator=(const SimGPU&) = delete;
 
-    // Compile the compute shaders from `shaderDir` (with trailing slash). False if unavailable.
+    // Compile all shaders from `shaderDir` (with trailing slash). False if unavailable.
     bool Load(const char* shaderDir);
     bool Loaded() const { return stepProg_ != 0; }
 
@@ -23,21 +31,62 @@ public:
     void Upload(const SimCPU& cpu);
     // Replace ω only (σ changed): read back, patch .w, re-upload. Event-driven, not per frame.
     void SetOmega(const std::vector<double>& w);
-    // `steps` forward-Euler steps (dispatch + barrier + swap each).
+    // `steps` forward-Euler steps (dispatch + barrier + swap each), timed with a GPU query.
     void Step(int steps, double dt, double J, double K, double F, double R, const CursorInput& c);
-    // Read the current state back as 4·N floats (x, y, θ, ω per agent). Synchronizes.
+    // Read the current state back as 4·N floats (x, y, θ, ω per agent). Synchronizes: tests only.
     void Readback(std::vector<float>& out) const;
 
+    // Queue the COM/order-parameter reduction of the current state (call once per frame).
+    void Reduce();
+    // Latest finished reduction (1–2 frames old, never blocks). False until one has arrived
+    // for the current state generation (i.e. since the last Upload).
+    bool Stats(GpuStats& out);
+
+    // Block until all queued GPU work is done (tests only).
+    void Finish();
+
+    // GPU time per step in ms (smoothed, from timer queries); 0 until measured.
+    double StepMs();
+
+    // Draw the agents into the currently bound render target (canvas of W×H px).
+    void Draw(double camX, double camY, double scale, int W, int H, double radiusPx);
+
     int N() const { return n_; }
-    unsigned int StateBuffer() const { return buf_[cur_]; }  // current state SSBO
 
 private:
-    void Release();
+    static constexpr int kRing = 3;  // reduction results / timer queries in flight
 
-    unsigned int stepProg_ = 0;
+    void Release();
+    void PollTimers();
+
+    unsigned int stepProg_ = 0, reduceProg_ = 0, drawProg_ = 0, vao_ = 0;
     int locN_ = -1, locDt_ = -1, locJ_ = -1, locK_ = -1, locF_ = -1, locR_ = -1, locMouse_ = -1,
         locCursorOn_ = -1;
-    unsigned int buf_[2] = {0, 0};
+    int rlocN_ = -1, rlocPass_ = -1, rlocGroups_ = -1;
+    int dlocCam_ = -1, dlocScale_ = -1, dlocView_ = -1, dlocRadius_ = -1;
+
+    unsigned int buf_[2] = {0, 0};  // ping-pong state
     int cur_ = 0;
     int n_ = 0;
+    unsigned int partials_ = 0;
+    int generation_ = 0;  // bumped on Upload: drop reductions of a replaced state
+
+    struct Slot {
+        unsigned int result = 0;  // 3 × vec4
+        void* fence = nullptr;    // GLsync
+        int generation = -1;
+    };
+    Slot ring_[kRing];
+    int ringNext_ = 0;
+    GpuStats stats_;
+    bool statsValid_ = false;
+
+    struct Timer {
+        unsigned int query = 0;
+        int steps = 0;
+        bool pending = false;
+    };
+    Timer timers_[kRing];
+    int timerNext_ = 0;
+    double stepMs_ = 0;
 };
