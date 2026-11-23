@@ -1,0 +1,55 @@
+// Model constants, defaults and presets, all taken from reference/swarmalator_reference.html.
+#pragma once
+
+namespace model {
+
+// --- dynamics (reference: step()) ---
+constexpr double kDt = 0.05;              // loop(): const dt = 0.05
+constexpr double kSoftening = 1e-4;       // r2 = dx² + dy² + 1e-4
+constexpr double kCursorEps = 1e-3;       // r = |d| + 1e-3
+constexpr double kCursorRange = 2.5;      // if (r < R * 2.5)
+constexpr double kInitHalfWidth = 1.5;    // init(): x, y ~ U(-1.5, 1.5)
+constexpr double kGaussEps = 1e-12;       // setFreqs(): log(random() + 1e-12)
+
+// --- loop / view (reference: loop(), resize(), draw()) ---
+constexpr double kStepsPerSpeed = 5.0;    // want = max(1, round(5 * P.V))
+constexpr double kStepBudgetMs = 12.0;    // break when performance.now() - t0 > 12
+constexpr double kCamFollow = 0.08;       // camX += (mx/N - camX) * 0.08
+constexpr double kScaleDivisor = 3.2;     // scale = min(W, H) / 3.2
+constexpr int kHudEveryFrames = 10;       // if (++frame % 10 === 0)
+constexpr double kDotScale = 0.028;       // rad = clamp(scale * 0.028 * sqrt(500/N), 2.2, 5)
+constexpr double kDotRefN = 500.0;
+constexpr double kDotMinPx = 2.2;
+constexpr double kDotMaxPx = 5.0;
+constexpr double kDotSat = 0.85;          // hsl(h 85% 62%)
+constexpr double kDotLight = 0.62;
+constexpr float kTrailFade = 0.14f;       // rgba(11,13,18,0.14)
+constexpr float kCursorGlowRadius = 1.4f; // createRadialGradient(..., rr * 1.4)
+constexpr float kCursorDotPx = 2.5f;      // arc(cx, cy, 2.5, ...)
+constexpr float kDashOn = 4.f, kDashOff = 5.f;  // setLineDash([4, 5])
+constexpr int kPanelWidth = 300;          // aside { width: 300px }
+
+// --- defaults (reference: const P = {...}) ---
+struct Params {
+    double J = 1.0;    // phase -> space coupling
+    double K = 0.0;    // phase sync
+    double S = 0.0;    // frequency spread sigma
+    double F = 1.0;    // cursor repulsion strength
+    double R = 0.35;   // cursor radius
+    double N = 400;    // swarmalators
+    double V = 1.0;    // speed
+};
+
+struct Preset { const char* name; double J, K; };
+constexpr Preset kPresets[] = {
+    {"Static sync", 0.1, 1.0},
+    {"Static async", 0.1, -1.0},
+    {"Phase wave", 1.0, 0.0},
+    {"Splintered wave", 1.0, -0.5},
+    {"Active wave", 1.0, -0.75},
+    {"Clumping", -0.5, 0.2},
+};
+constexpr int kNumPresets = sizeof(kPresets) / sizeof(kPresets[0]);
+constexpr double kPresetMatchTol = 1e-6;  // markPreset(): Math.abs(...) < 1e-6
+
+}  // namespace model

@@ -1,0 +1,40 @@
+// raygui control panel + HUD, styled after the reference's palette and layout.
+#pragma once
+#include "model.h"
+#include "raylib.h"
+
+namespace pal {  // reference :root palette
+constexpr Color bg = {0x0b, 0x0d, 0x12, 255};
+constexpr Color panel = {0x12, 0x15, 0x1d, 255};
+constexpr Color line = {0x23, 0x28, 0x38, 255};
+constexpr Color fg = {0xe6, 0xe8, 0xef, 255};
+constexpr Color muted = {0x8a, 0x90, 0xa6, 255};
+constexpr Color accent = {0x8f, 0xb4, 0xff, 255};
+}  // namespace pal
+
+struct UiState {
+    model::Params P;
+    bool paused = false;
+    bool trails = false;
+};
+
+// What the panel asked for this frame (applied by main after drawing).
+struct UiActions {
+    bool reinit = false;        // N changed or a preset was picked
+    bool refreq = false;        // σ changed
+    bool reset = false;         // Reset button
+    bool togglePause = false;
+    bool toggleTrails = false;
+};
+
+struct HudValues {
+    bool valid = false;  // reference HUD is empty until the first refresh
+    double Splus = 0, Sminus = 0, R = 0;
+};
+
+void UiInit();    // after InitWindow: loads fonts and applies the raygui style
+void UiUnload();
+UiActions UiPanel(Rectangle area, UiState& s);
+void UiHud(Rectangle canvas, const HudValues& h);
+Texture2D UiDiscTexture();  // shared anti-aliased disc sprite (owned by the UI)
+bool UiPresetActive(const model::Params& P, int i);

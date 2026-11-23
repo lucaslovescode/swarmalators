@@ -27,7 +27,10 @@ cmake -B build-dbg -DCMAKE_BUILD_TYPE=Debug && cmake --build build-dbg -j
 - GLSL files live in `shaders/` and are copied next to the executable at build time.
   **Load them relative to `GetApplicationDirectory()`, not the working directory**, or the
   `.exe` breaks when launched from elsewhere.
-- `src/main.cpp` is currently only a Phase 0 smoke test. Replace it.
+- UI fonts (DejaVu Sans / Sans Mono, Bitstream Vera license) live in `assets/fonts/` and are copied
+  next to the executable like `shaders/`. The reference's web fonts aren't shipped with it.
+- `./build/swarmalator --sanity [steps]` runs every preset headless and checks the sanity criteria below.
+  Dev-only flags: `--seed S`, `--size WxH`, `--shot file.png [--frames N] [--preset i] [--cursor] [--trails]`.
 
 ## Model (must match the reference exactly)
 

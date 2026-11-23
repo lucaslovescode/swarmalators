@@ -27,14 +27,20 @@ FetchContent_Declare(raygui
 
 FetchContent_MakeAvailable(raylib raygui)
 
-add_executable(swarmalator src/main.cpp)
-target_include_directories(swarmalator PRIVATE ${raygui_SOURCE_DIR}/src)
+add_executable(swarmalator src/main.cpp src/sim_cpu.cpp src/ui.cpp)
+target_include_directories(swarmalator SYSTEM PRIVATE ${raygui_SOURCE_DIR}/src)
 target_link_libraries(swarmalator PRIVATE raylib)
 
-# Shaders are loaded at runtime from ./shaders next to the executable
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(swarmalator PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+endif()
+
+# Shaders and assets (fonts) are loaded at runtime from next to the executable
 add_custom_command(TARGET swarmalator POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
-          ${CMAKE_SOURCE_DIR}/shaders $<TARGET_FILE_DIR:swarmalator>/shaders)
+          ${CMAKE_SOURCE_DIR}/shaders $<TARGET_FILE_DIR:swarmalator>/shaders
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+          ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:swarmalator>/assets)
 
 if(WIN32)
   # Single self-contained .exe, no console window in Release, no MinGW DLLs to ship

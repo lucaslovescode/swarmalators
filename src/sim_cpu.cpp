@@ -1,0 +1,106 @@
+#include "sim_cpu.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include "model.h"
+
+namespace {
+constexpr double kTau = 6.283185307179586476925286766559;
+}
+
+SimCPU::SimCPU(uint64_t seed) : rng_(seed) {}
+
+double SimCPU::uniform() {
+    return std::uniform_real_distribution<double>(0.0, 1.0)(rng_);
+}
+
+void SimCPU::init(int N, double sigma) {
+    n_ = N;
+    x_.assign(N, 0); y_.assign(N, 0); th_.assign(N, 0); w_.assign(N, 0);
+    vx_.assign(N, 0); vy_.assign(N, 0); cs_.assign(N, 0); sn_.assign(N, 0); dth_.assign(N, 0);
+    for (int i = 0; i < N; i++) {
+        x_[i] = (uniform() * 2 - 1) * model::kInitHalfWidth;
+        y_[i] = (uniform() * 2 - 1) * model::kInitHalfWidth;
+        th_[i] = uniform() * kTau;
+    }
+    setFreqs(sigma);
+}
+
+void SimCPU::setFreqs(double sigma) {
+    for (int i = 0; i < n_; i++) {
+        // Box–Muller, exactly as the reference
+        const double u = uniform(), v = uniform();
+        const double g = std::sqrt(-2 * std::log(u + model::kGaussEps)) * std::cos(kTau * v);
+        w_[i] = g * sigma;
+    }
+}
+
+void SimCPU::step(double dt, double J, double K, double F, double R, const CursorInput& cursor) {
+    const int N = n_;
+    const double invN = 1.0 / N;
+    std::fill(vx_.begin(), vx_.end(), 0.0);
+    std::fill(vy_.begin(), vy_.end(), 0.0);
+    std::fill(dth_.begin(), dth_.end(), 0.0);
+    for (int i = 0; i < N; i++) { cs_[i] = std::cos(th_[i]); sn_[i] = std::sin(th_[i]); }
+
+    // Pairwise interactions, using the antisymmetry of each pair term (j > i only).
+    for (int i = 0; i < N; i++) {
+        const double xi = x_[i], yi = y_[i], ci = cs_[i], si = sn_[i];
+        double ax = 0, ay = 0, at = 0;
+        for (int j = i + 1; j < N; j++) {
+            const double dx = x_[j] - xi, dy = y_[j] - yi;
+            const double r2 = dx * dx + dy * dy + model::kSoftening;
+            const double r = std::sqrt(r2);
+            const double cj = cs_[j], sj = sn_[j];
+            const double cosD = cj * ci + sj * si;  // cos(θj − θi)
+            const double sinD = sj * ci - cj * si;  // sin(θj − θi)
+            const double a = (1 + J * cosD) / r - 1 / r2;
+            const double fx = dx * a, fy = dy * a;
+            ax += fx; ay += fy; vx_[j] -= fx; vy_[j] -= fy;
+            const double s = sinD / r;
+            at += s; dth_[j] -= s;
+        }
+        vx_[i] += ax; vy_[i] += ay; dth_[i] += at;
+    }
+
+    const bool on = cursor.active && F > 0;
+    for (int i = 0; i < N; i++) {
+        double ux = vx_[i] * invN, uy = vy_[i] * invN;
+        if (on) {
+            const double dx = x_[i] - cursor.x, dy = y_[i] - cursor.y;
+            const double r = std::sqrt(dx * dx + dy * dy) + model::kCursorEps;
+            if (r < R * model::kCursorRange) {
+                const double m = F * std::exp(-(r * r) / (R * R)) / r;
+                ux += dx / r * m; uy += dy / r * m;
+            }
+        }
+        x_[i] += ux * dt; y_[i] += uy * dt;
+        th_[i] += (w_[i] + K * invN * dth_[i]) * dt;
+    }
+}
+
+void SimCPU::centerOfMass(double& mx, double& my) const {
+    mx = 0; my = 0;
+    for (int i = 0; i < n_; i++) { mx += x_[i]; my += y_[i]; }
+    if (n_ > 0) { mx /= n_; my /= n_; }
+}
+
+OrderParams SimCPU::orderParams() const {
+    double mx, my;
+    centerOfMass(mx, my);
+    double pr = 0, pi = 0, mr = 0, mi = 0, sr = 0, si = 0;
+    for (int i = 0; i < n_; i++) {
+        const double phi = std::atan2(y_[i] - my, x_[i] - mx);
+        pr += std::cos(phi + th_[i]); pi += std::sin(phi + th_[i]);
+        mr += std::cos(phi - th_[i]); mi += std::sin(phi - th_[i]);
+        sr += std::cos(th_[i]); si += std::sin(th_[i]);
+    }
+    OrderParams o;
+    if (n_ > 0) {
+        o.Splus = std::hypot(pr, pi) / n_;
+        o.Sminus = std::hypot(mr, mi) / n_;
+        o.R = std::hypot(sr, si) / n_;
+    }
+    return o;
+}
