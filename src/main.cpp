@@ -182,6 +182,7 @@ int RunValidate(const Args& args) {
     cases.push_back({"Phase wave, sigma=0.5", 400, 1.0, 0.0, 0.5, false});
     cases.push_back({"Phase wave + cursor", 400, 1.0, 0.0, 0.0, true});
     cases.push_back({"Active wave, N=1000", 1000, 1.0, -0.75, 0.0, false});
+    cases.push_back({"Phase wave, N=3000", 3000, 1.0, 0.0, 0.0, false});  // 12 tiles, last one partial
 
     const model::Params def;
     const int steps = std::max(1, args.validateSteps);
@@ -249,8 +250,29 @@ int RunValidate(const Args& args) {
                     !ok ? "FAIL" : strict ? "PASS" : "PASS*");
         allOk = allOk && ok;
     }
+    // Split steps (large-N frame budget) must be bit-identical to whole-step dispatches.
+    bool sliceOk = true;
+    {
+        SimCPU init(args.seed + 99);
+        init.init(1000, 0.3);
+        CursorInput cur;
+        cur.active = true; cur.x = 0.1; cur.y = -0.2;
+        std::vector<float> whole, sliced;
+        gpu.Upload(init);
+        gpu.Step(50, model::kDt, 1.0, -0.75, def.F, def.R, cur);
+        gpu.Readback(whole);
+        gpu.Upload(init);
+        gpu.Step(50, model::kDt, 1.0, -0.75, def.F, def.R, cur, 300);  // 300: not a multiple of 256
+        gpu.Readback(sliced);
+        double maxDiff = 0;
+        for (size_t i = 0; i < whole.size(); i++) maxDiff = std::max(maxDiff, (double)std::fabs(whole[i] - sliced[i]));
+        sliceOk = maxDiff == 0.0;
+        std::printf("\nsplit steps (300-row slices) vs whole steps, N=1000, 50 steps: max diff %.1e  %s\n", maxDiff,
+                    sliceOk ? "PASS (bit-identical)" : "FAIL");
+    }
+    allOk = allOk && sliceOk;
     const bool reduceOk = reduceErr < kReduceTol;
-    std::printf("\nreduce.comp vs double reference (COM, S+, S-, R), all cases: max error %.2e  %s\n", reduceErr,
+    std::printf("reduce.comp vs double reference (COM, S+, S-, R), all cases: max error %.2e  %s\n", reduceErr,
                 reduceOk ? "PASS" : "FAIL");
     allOk = allOk && reduceOk;
     if (anyLimited)
@@ -346,6 +368,7 @@ int main(int argc, char** argv) {
     TraceLog(LOG_INFO, "SIM: %s simulation", useGpu ? "GPU (compute shader)" : "CPU (reference)");
 
     UiState ui;
+    ui.nMax = useGpu ? model::kNMaxGpu : model::kNMaxCpu;
     SimCPU sim(args.seed);  // CPU reference: the simulation in --cpu mode, the RNG/initializer otherwise
     if (args.shotPreset >= 0 && args.shotPreset < model::kNumPresets) {
         ui.P.J = model::kPresets[args.shotPreset].J;
@@ -353,7 +376,7 @@ int main(int argc, char** argv) {
         ui.P.S = model::kPresetSigma;
     }
     ui.trails = args.shotTrails;
-    if (args.n > 0) ui.P.N = args.n;
+    if (args.n > 0) ui.P.N = std::clamp(args.n, model::kNMin, ui.nMax);
     double camX = 0, camY = 0;
     auto init = [&]() {
         sim.init((int)ui.P.N, ui.P.S);
@@ -375,6 +398,9 @@ int main(int argc, char** argv) {
     long frame = 0;
     GpuStats gpuStats;  // COM + order parameters from reduce.comp, 1–2 frames old
     int lastSteps = 0;
+    double cpuStepMs = 0;
+    long perfSteps = 0, perfFrames = 0;  // HUD performance window (since the last HUD refresh)
+    double perfT0 = GetTime();
     double shotT0 = 0;
 
     while (!WindowShouldClose()) {
@@ -434,20 +460,22 @@ int main(int argc, char** argv) {
         if (!ui.paused) {
             const int want = std::max(1, (int)std::lround(model::kStepsPerSpeed * ui.P.V));
             if (useGpu) {
-                // Same 12 ms budget as the reference, measured on the GPU: the reference runs steps
-                // until the elapsed time exceeds the budget, i.e. floor(budget / perStep) + 1 of them.
-                int steps = want;
-                const double perStep = gpu.StepMs();
-                if (perStep > 0) steps = std::min(want, (int)(model::kStepBudgetMs / perStep) + 1);
-                gpu.Step(steps, model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor);
-                lastSteps = steps;
+                // The reference's 12 ms compute budget, measured with GPU timer queries. At large N
+                // that buys less than one step per frame; the step is then split across frames
+                // (adaptive substeps) so the frame rate holds while the simulation slows down.
+                lastSteps = gpu.Advance(want, model::kStepBudgetMs, model::kDt, ui.P.J, ui.P.K, ui.P.F,
+                                        ui.P.R, cursor);
             } else {
                 const double t0 = NowMs();
+                lastSteps = 0;
                 for (int k = 0; k < want; k++) {
                     sim.step(model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor);
+                    lastSteps++;
                     if (NowMs() - t0 > model::kStepBudgetMs) break;
                 }
+                cpuStepMs = (NowMs() - t0) / lastSteps;
             }
+            perfSteps += lastSteps;
         }
         if (useGpu) gpu.Reduce();  // COM + order parameters of this frame's state, read back later
 
@@ -461,7 +489,7 @@ int main(int argc, char** argv) {
         {
             const int N = useGpu ? gpu.N() : sim.N();
             const double rad = std::clamp(scale * model::kDotScale * std::sqrt(model::kDotRefN / N),
-                                          model::kDotMinPx, model::kDotMaxPx);
+                                          model::DotMinPx(N), model::kDotMaxPx);
             if (useGpu) {
                 gpu.Draw(camX, camY, scale, W, H, rad);  // straight from the state SSBO
             } else {
@@ -498,13 +526,21 @@ int main(int argc, char** argv) {
         EndBlendMode();
 
         if (frame == 0) shotT0 = GetTime();
+        perfFrames++;
         if (++frame % model::kHudEveryFrames == 0) {
             if (!useGpu) {
                 const OrderParams o = sim.orderParams();
-                hud = {true, o.Splus, o.Sminus, o.R};
+                hud.valid = true; hud.Splus = o.Splus; hud.Sminus = o.Sminus; hud.R = o.R;
             } else if (gpu.Stats(gpuStats)) {
-                hud = {true, gpuStats.op.Splus, gpuStats.op.Sminus, gpuStats.op.R};
+                hud.valid = true;
+                hud.Splus = gpuStats.op.Splus; hud.Sminus = gpuStats.op.Sminus; hud.R = gpuStats.op.R;
             }
+            const double now = GetTime();
+            hud.fps = perfFrames / std::max(1e-6, now - perfT0);
+            hud.stepsPerFrame = (double)perfSteps / std::max(1L, perfFrames);
+            hud.stepMs = useGpu ? gpu.StepMs() : cpuStepMs;
+            hud.gpu = useGpu;
+            perfSteps = 0; perfFrames = 0; perfT0 = now;
         }
         hud.zoom = zoom;
         UiHud({0, 0, (float)W, (float)H}, hud);

@@ -36,12 +36,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(swarmalator PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 endif()
 
-# Shaders and assets (fonts) are loaded at runtime from next to the executable
-add_custom_command(TARGET swarmalator POST_BUILD
+# Shaders and assets (fonts) are loaded at runtime from next to the executable. A separate
+# always-run target (not a POST_BUILD step), so editing a shader alone still updates the copy.
+add_custom_target(copy_runtime_files ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           ${CMAKE_SOURCE_DIR}/shaders $<TARGET_FILE_DIR:swarmalator>/shaders
   COMMAND ${CMAKE_COMMAND} -E copy_directory
-          ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:swarmalator>/assets)
+          ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:swarmalator>/assets
+  COMMENT "Copying shaders/ and assets/ next to the executable")
+add_dependencies(swarmalator copy_runtime_files)
 
 if(WIN32)
   # Single self-contained .exe, no console window in Release, no MinGW DLLs to ship

@@ -77,6 +77,18 @@ Diagnostics (HUD, bottom-left, refreshed every 10 frames), φ_i = atan2 about th
 
 Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1; Static async → S±, R ≈ 0.
 
+## Scale (Phase 4, as built)
+
+- `step.comp` tiles j through `shared` memory (256 per tile, x, y, cos θ, sin θ), uses `inversesqrt`,
+  and computes rows `[uRowBegin, uRowEnd)` per dispatch.
+- Frame budget: `SimGPU::Advance` spends ≈ 12 ms of measured GPU time (timer queries, per-row cost) per
+  frame. When a full step costs more than that (≈ N > 20k on an Intel Arc iGPU), the step is split into
+  row slices across frames and swapped in only when complete, so FPS holds and the simulation slows down.
+  `--validate` checks that split steps are bit-identical to whole ones.
+- N slider: log-mapped 50 → 50,000 (step 10 below 1000, 2 significant digits above); `--cpu` keeps the
+  reference's 50 → 1000. HUD line above S±: fps, steps/frame, GPU ms per full step.
+- Dot radius floor: 2.2 px up to N = 1000 (reference), then 2.2·sqrt(1000/N), never below 1.2 px.
+
 ## View & look
 
 - Camera follows the center of mass: `cam += (com − cam) · 0.08` per frame.

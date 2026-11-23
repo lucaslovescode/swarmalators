@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -60,7 +61,7 @@ Texture2D MakeDiscTexture() {
 
 const char* kAllText =
     " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz"
-    "{|}~ θσΣΔωφ·→−±≈ẋ×";
+    "{|}~ θσΣΔωφ·→−±≈ẋ×–";
 
 Font LoadUiFont(const char* file, int size) {
     const char* path = TextFormat("%sassets/fonts/%s", GetApplicationDirectory(), file);
@@ -238,6 +239,62 @@ bool RepeatButton(Rectangle r, const char* text) {
     return false;
 }
 
+// "50,000"
+const char* WithCommas(int v) {
+    char raw[16];
+    std::snprintf(raw, sizeof raw, "%d", v);
+    std::string out;
+    const int len = (int)std::strlen(raw);
+    for (int k = 0; k < len; k++) {
+        if (k > 0 && (len - k) % 3 == 0) out += ',';
+        out += raw[k];
+    }
+    return TextFormat("%s", out.c_str());
+}
+
+// N on a log scale from kNMin to nMax: below 1000 it snaps to the reference's step of 10,
+// above to 2 significant digits (1,100 · 1,200 … 10,000 · 11,000 … 50,000).
+int NiceN(double n, int nMax) {
+    int v;
+    if (n < 1000) {
+        v = (int)std::lround(n / model::kNStepSmall) * model::kNStepSmall;
+    } else {
+        const double mag = std::pow(10.0, std::floor(std::log10(n)) - 1);
+        v = (int)(std::lround(n / mag) * mag);
+    }
+    return std::clamp(v, model::kNMin, nMax);
+}
+
+bool LogNSlider(float x, float& y, float w, double& N, int nMax) {
+    Text(F.body13, "Swarmalators N", x, y + 1, pal::fg);
+    const char* out = WithCommas((int)N);
+    Text(F.mono12, out, x + w - TextW(F.mono12, out), y + 2, pal::accent);
+    y += kCtrlLabelH + kCtrlGap;
+
+    const double span = std::log((double)nMax / model::kNMin);
+    const double t = std::log(N / model::kNMin) / span;
+    const Rectangle r = {x, y, w, kSliderH};
+    float ft = (float)t;
+    GuiSliderPro(r, nullptr, nullptr, &ft, 0.f, 1.f, (int)(2 * kThumbR));
+    bool changed = false;
+    if (ft != (float)t) {
+        const int nv = NiceN(model::kNMin * std::exp(ft * span), nMax);
+        changed = nv != (int)N;
+        if (changed) N = nv;
+    }
+    const float f = (float)(std::log(N / model::kNMin) / span);
+    const float tx0 = x + kThumbR, tx1 = x + w - kThumbR, cy = y + kSliderH / 2;
+    const float tx = tx0 + std::clamp(f, 0.f, 1.f) * (tx1 - tx0);
+    const bool hover = CheckCollisionPointRec(GetMousePosition(), r);
+    DrawRectangleRounded({x, cy - kTrackH / 2, w, kTrackH}, 1.0f, 6, pal::line);
+    DrawRectangleRounded({x, cy - kTrackH / 2, tx - x, kTrackH}, 1.0f, 6, pal::accent);
+    const float tr = kThumbR + (hover ? 1.0f : 0.0f);
+    DrawTexturePro(gDisc, {0, 0, (float)gDisc.width, (float)gDisc.height}, {tx - tr, cy - tr, 2 * tr, 2 * tr},
+                   {0, 0}, 0, pal::accent);
+    y += kSliderH;
+    return changed;
+}
+
 // .ctrl: label + value on one row, slider underneath. With `stepper`, − / + buttons next to the
 // value nudge it by one `step`. Returns true when the value changed.
 bool SliderCtrl(float x, float& y, float w, const char* label, double& v, double mn, double mx,
@@ -410,7 +467,7 @@ UiActions UiPanel(Rectangle area, UiState& s) {
 
     // --- Simulation ---
     GroupLabel("SIMULATION", x, y);
-    if (SliderCtrl(x, y, w, "Swarmalators N", P.N, 50, 1000, 10, 0)) act.reinit = true;
+    if (LogNSlider(x, y, w, P.N, s.nMax)) act.reinit = true;
     y += kGroupGap;
     SliderCtrl(x, y, w, "Speed", P.V, 0.2, 3, 0.1, 1);
     y += kGroupGap;
@@ -477,5 +534,16 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         full.push_back({"  zoom ", m, pal::muted});
         full.push_back({TextFormat("%.2f×", h.zoom), m, pal::fg});
     }
-    DrawRun(full, canvas.x + 16, canvas.y + canvas.height - 14 - 18 + 3);
+    const float lineH = 18;  // 12px × 1.5
+    const float y0 = canvas.y + canvas.height - 14 - lineH + 3;
+    DrawRun(full, canvas.x + 16, y0);
+    // Phase 4 performance line, above the order parameters
+    const std::vector<Piece> perf = {
+        {TextFormat("%.0f", h.fps), m, pal::fg}, {" fps  ", m, pal::muted},
+        {TextFormat(h.stepsPerFrame < 10 ? "%.2f" : "%.1f", h.stepsPerFrame), m, pal::fg},
+        {" steps/frame  ", m, pal::muted},
+        {h.stepMs > 0 ? TextFormat("%.2f ms", h.stepMs) : "–", m, pal::fg},
+        {h.gpu ? "/step (GPU)" : "/step (CPU)", m, pal::muted},
+    };
+    DrawRun(perf, canvas.x + 16, y0 - lineH);
 }

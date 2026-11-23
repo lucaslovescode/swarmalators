@@ -1,5 +1,6 @@
 #include "sim_gpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -13,6 +14,7 @@ namespace {
 constexpr int kLocalSize = 256;  // must match local_size_x in step.comp / reduce.comp
 constexpr int kResultVec4 = 3;   // reduce.comp result[] size
 constexpr double kTimerSmoothing = 0.2;
+constexpr long long kInitialRows = 8192;  // rows per frame before the first timer result at a new N
 
 unsigned int LoadCompute(const char* path) {
     char* code = LoadFileText(path);
@@ -98,6 +100,8 @@ bool SimGPU::Load(const char* shaderDir) {
     locR_ = rlGetLocationUniform(stepProg_, "uR");
     locMouse_ = rlGetLocationUniform(stepProg_, "uMouse");
     locCursorOn_ = rlGetLocationUniform(stepProg_, "uCursorOn");
+    locRowBegin_ = rlGetLocationUniform(stepProg_, "uRowBegin");
+    locRowEnd_ = rlGetLocationUniform(stepProg_, "uRowEnd");
     rlocN_ = rlGetLocationUniform(reduceProg_, "uN");
     rlocPass_ = rlGetLocationUniform(reduceProg_, "uPass");
     rlocGroups_ = rlGetLocationUniform(reduceProg_, "uGroups");
@@ -126,8 +130,10 @@ void SimGPU::Upload(const SimCPU& cpu) {
         for (auto& b : buf_) b = rlLoadShaderBuffer((unsigned)(data.size() * sizeof(float)), nullptr, RL_DYNAMIC_COPY);
         partials_ = rlLoadShaderBuffer(Groups(N) * 2 * 4 * sizeof(float), nullptr, RL_DYNAMIC_COPY);
         n_ = N;
+        perRowMs_ = 0;  // cost per row scales with N: re-measure
     }
     cur_ = 0;
+    rowsDone_ = 0;
     rlUpdateShaderBuffer(buf_[cur_], data.data(), (unsigned)(data.size() * sizeof(float)), 0);
     generation_++;
     statsValid_ = false;
@@ -138,10 +144,33 @@ void SimGPU::SetOmega(const std::vector<double>& w) {
     Readback(data);
     for (int i = 0; i < n_ && i < (int)w.size(); i++) data[4 * i + 3] = (float)w[i];
     rlUpdateShaderBuffer(buf_[cur_], data.data(), (unsigned)(data.size() * sizeof(float)), 0);
+    rowsDone_ = 0;  // restart a partial step so every row of it uses the new ω
 }
 
-void SimGPU::Step(int steps, double dt, double J, double K, double F, double R, const CursorInput& c) {
-    if (!stepProg_ || n_ == 0 || steps <= 0) return;
+void SimGPU::Step(int steps, double dt, double J, double K, double F, double R, const CursorInput& c,
+                  int sliceRows) {
+    if (steps <= 0 || n_ == 0) return;
+    long long left = (long long)steps * n_ - rowsDone_;  // finishes any partial step too
+    while (left > 0) {
+        const long long r = sliceRows > 0 ? std::min<long long>(sliceRows, left) : left;
+        RunRows(r, dt, J, K, F, R, c);
+        left -= r;
+    }
+}
+
+int SimGPU::Advance(int wantSteps, double budgetMs, double dt, double J, double K, double F, double R,
+                    const CursorInput& c) {
+    if (wantSteps <= 0 || n_ == 0) return 0;
+    const long long quota = (long long)wantSteps * n_;
+    const double perRow = PerRowMs();
+    long long rows = perRow > 0 ? (long long)(budgetMs / perRow) : kInitialRows;
+    rows = std::max<long long>(rows, kLocalSize);  // always make some progress
+    rows = std::min(rows, quota);
+    return RunRows(rows, dt, J, K, F, R, c);
+}
+
+int SimGPU::RunRows(long long rows, double dt, double J, double K, double F, double R, const CursorInput& c) {
+    if (!stepProg_ || n_ == 0 || rows <= 0) return 0;
     PollTimers();
     Timer& tm = timers_[timerNext_];
     const bool timing = tm.query && !tm.pending;
@@ -159,22 +188,36 @@ void SimGPU::Step(int steps, double dt, double J, double K, double F, double R, 
     rlSetUniform(locR_, &fR, RL_SHADER_UNIFORM_FLOAT, 1);
     rlSetUniform(locMouse_, mouse, RL_SHADER_UNIFORM_VEC2, 1);
     rlSetUniform(locCursorOn_, &on, RL_SHADER_UNIFORM_INT, 1);
-    for (int s = 0; s < steps; s++) {
+    int completed = 0;
+    long long left = rows;
+    while (left > 0) {
+        const int begin = rowsDone_;
+        const int end = (int)std::min<long long>(n_, begin + left);
+        rlSetUniform(locRowBegin_, &begin, RL_SHADER_UNIFORM_INT, 1);
+        rlSetUniform(locRowEnd_, &end, RL_SHADER_UNIFORM_INT, 1);
         rlBindShaderBuffer(buf_[cur_], 0);
         rlBindShaderBuffer(buf_[1 - cur_], 1);
-        rlComputeShaderDispatch(Groups(n_), 1, 1);
-        // Make this step's writes visible to the next dispatch, the reduction and the draw.
+        rlComputeShaderDispatch(Groups(end - begin), 1, 1);
+        // Make the writes visible to the next dispatch, the reduction and the draw.
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-        cur_ = 1 - cur_;
+        left -= end - begin;
+        rowsDone_ = end;
+        if (rowsDone_ == n_) {  // all rows of this step written: swap
+            cur_ = 1 - cur_;
+            rowsDone_ = 0;
+            completed++;
+        }
     }
     rlDisableShader();
 
     if (timing) {
         glEndQuery(GL_TIME_ELAPSED);
-        tm.steps = steps;
+        tm.rows = rows;
+        tm.n = n_;
         tm.pending = true;
         timerNext_ = (timerNext_ + 1) % kRing;
     }
+    return completed;
 }
 
 void SimGPU::PollTimers() {
@@ -186,18 +229,20 @@ void SimGPU::PollTimers() {
         GLuint64 ns = 0;
         glGetQueryObjectui64v(t.query, GL_QUERY_RESULT, &ns);
         t.pending = false;
-        if (ns == 0 || t.steps <= 0) continue;
-        const double ms = (double)ns * 1e-6 / t.steps;
-        stepMs_ = stepMs_ > 0 ? stepMs_ + (ms - stepMs_) * kTimerSmoothing : ms;
+        if (ns == 0 || t.rows <= 0 || t.n != n_) continue;  // per-row cost depends on N
+        const double ms = (double)ns * 1e-6 / (double)t.rows;
+        perRowMs_ = perRowMs_ > 0 ? perRowMs_ + (ms - perRowMs_) * kTimerSmoothing : ms;
     }
+}
+
+double SimGPU::PerRowMs() {
+    PollTimers();
+    return perRowMs_;
 }
 
 void SimGPU::Finish() { glFinish(); }
 
-double SimGPU::StepMs() {
-    PollTimers();
-    return stepMs_;
-}
+double SimGPU::StepMs() { return PerRowMs() * n_; }
 
 void SimGPU::Readback(std::vector<float>& out) const {
     out.resize(4 * (size_t)n_);

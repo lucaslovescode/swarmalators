@@ -1,5 +1,6 @@
 // Model constants, defaults and presets, all taken from reference/swarmalator_reference.html.
 #pragma once
+#include <cmath>
 
 namespace model {
 
@@ -20,6 +21,15 @@ constexpr int kHudEveryFrames = 10;       // if (++frame % 10 === 0)
 constexpr double kDotScale = 0.028;       // rad = clamp(scale * 0.028 * sqrt(500/N), 2.2, 5)
 constexpr double kDotRefN = 500.0;
 constexpr double kDotMinPx = 2.2;
+// Phase 4 (CLAUDE.md: "use a smaller floor at very large N"): above the reference's N range the
+// floor shrinks as 1/sqrt(N), down to this. The reference's range (N <= 1000) is unchanged.
+constexpr double kDotFloorRefN = 1000.0;
+constexpr double kDotMinPxLargeN = 1.2;
+inline double DotMinPx(int N) {
+    if (N <= kDotFloorRefN) return kDotMinPx;
+    const double f = kDotMinPx * std::sqrt(kDotFloorRefN / N);
+    return f > kDotMinPxLargeN ? f : kDotMinPxLargeN;
+}
 constexpr double kDotMaxPx = 5.0;
 constexpr double kDotSat = 0.85;          // hsl(h 85% 62%)
 constexpr double kDotLight = 0.62;
@@ -28,6 +38,12 @@ constexpr float kCursorGlowRadius = 1.4f; // createRadialGradient(..., rr * 1.4)
 constexpr float kCursorDotPx = 2.5f;      // arc(cx, cy, 2.5, ...)
 constexpr float kDashOn = 4.f, kDashOff = 5.f;  // setLineDash([4, 5])
 constexpr int kPanelWidth = 300;          // aside { width: 300px }
+
+// --- scale (Phase 4) ---
+constexpr int kNMin = 50;                 // reference N slider min
+constexpr int kNMaxCpu = 1000;            // reference N slider max: the CPU (--cpu) path keeps it
+constexpr int kNMaxGpu = 50000;           // GPU path (CLAUDE.md Phase 4: ≥ 50,000), log-mapped slider
+constexpr int kNStepSmall = 10;           // reference step below 1000; 2 significant digits above
 
 // --- zoom (addition, not in the reference: user request) ---
 // The view scale is min(W, H) / 3.2 × zoom, zoomed about the canvas center (the camera follows the COM).

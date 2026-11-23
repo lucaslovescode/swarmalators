@@ -31,8 +31,16 @@ public:
     void Upload(const SimCPU& cpu);
     // Replace ω only (σ changed): read back, patch .w, re-upload. Event-driven, not per frame.
     void SetOmega(const std::vector<double>& w);
-    // `steps` forward-Euler steps (dispatch + barrier + swap each), timed with a GPU query.
-    void Step(int steps, double dt, double J, double K, double F, double R, const CursorInput& c);
+    // Exactly `steps` full forward-Euler steps (finishing any partial step first). Tests use this.
+    // `sliceRows` > 0 computes each step in slices of that many rows (to test the split path).
+    void Step(int steps, double dt, double J, double K, double F, double R, const CursorInput& c,
+              int sliceRows = 0);
+    // Budgeted advance for the frame loop: up to `wantSteps` steps, limited to about `budgetMs` of
+    // GPU time (measured with timer queries). At large N that can be a fraction of a step: rows
+    // are computed in slices into the write buffer, which is swapped in once all N rows are done,
+    // so drawing always sees a complete state. Returns the number of steps completed.
+    int Advance(int wantSteps, double budgetMs, double dt, double J, double K, double F, double R,
+                const CursorInput& c);
     // Read the current state back as 4·N floats (x, y, θ, ω per agent). Synchronizes: tests only.
     void Readback(std::vector<float>& out) const;
 
@@ -45,7 +53,7 @@ public:
     // Block until all queued GPU work is done (tests only).
     void Finish();
 
-    // GPU time per step in ms (smoothed, from timer queries); 0 until measured.
+    // GPU time per full step in ms (smoothed, from timer queries); 0 until measured at this N.
     double StepMs();
 
     // Draw the agents into the currently bound render target (canvas of W×H px).
@@ -58,16 +66,19 @@ private:
 
     void Release();
     void PollTimers();
+    double PerRowMs();
+    int RunRows(long long rows, double dt, double J, double K, double F, double R, const CursorInput& c);
 
     unsigned int stepProg_ = 0, reduceProg_ = 0, drawProg_ = 0, vao_ = 0;
     int locN_ = -1, locDt_ = -1, locJ_ = -1, locK_ = -1, locF_ = -1, locR_ = -1, locMouse_ = -1,
-        locCursorOn_ = -1;
+        locCursorOn_ = -1, locRowBegin_ = -1, locRowEnd_ = -1;
     int rlocN_ = -1, rlocPass_ = -1, rlocGroups_ = -1;
     int dlocCam_ = -1, dlocScale_ = -1, dlocView_ = -1, dlocRadius_ = -1;
 
     unsigned int buf_[2] = {0, 0};  // ping-pong state
     int cur_ = 0;
     int n_ = 0;
+    int rowsDone_ = 0;  // rows of the in-progress step already written to buf_[1 - cur_]
     unsigned int partials_ = 0;
     int generation_ = 0;  // bumped on Upload: drop reductions of a replaced state
 
@@ -83,10 +94,11 @@ private:
 
     struct Timer {
         unsigned int query = 0;
-        int steps = 0;
+        long long rows = 0;  // agent rows computed inside the query
+        int n = 0;           // N at the time
         bool pending = false;
     };
     Timer timers_[kRing];
     int timerNext_ = 0;
-    double stepMs_ = 0;
+    double perRowMs_ = 0;  // GPU ms per agent row (one row = one agent against all N)
 };

@@ -16,6 +16,7 @@ struct UiState {
     model::Params P;
     bool paused = false;
     bool trails = false;
+    int nMax = model::kNMaxGpu;  // N slider max (kNMaxCpu in --cpu mode)
 };
 
 // What the panel asked for this frame (applied by main after drawing).
@@ -31,6 +32,9 @@ struct HudValues {
     bool valid = false;  // reference HUD is empty until the first refresh
     double Splus = 0, Sminus = 0, R = 0;
     double zoom = 1;     // shown when ≠ 1 (live, not on the 10-frame refresh)
+    // performance line (Phase 4), refreshed with the rest
+    double fps = 0, stepsPerFrame = 0, stepMs = 0;
+    bool gpu = true;
 };
 
 void UiInit();    // after InitWindow: loads fonts and applies the raygui style

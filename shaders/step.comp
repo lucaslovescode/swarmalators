@@ -1,13 +1,20 @@
 #version 430
 // One forward-Euler swarmalator step (CLAUDE.md "Model"; reference step()).
-// One invocation per agent i, looping over all j. Ping-pong: read stateIn, write stateOut.
-// State per agent: vec4(x, y, theta, omega).
+// One invocation per agent i, looping over all j in tiles of 256 staged through shared memory
+// (each tile entry holds x, y, cos θ, sin θ, so the trig is done once per j per workgroup).
+// Ping-pong: read stateIn, write stateOut. State per agent: vec4(x, y, theta, omega).
+//
+// Rows [uRowBegin, uRowEnd) are computed per dispatch, so one step can be split across frames
+// at large N; the caller swaps the buffers once all N rows are written.
 layout(local_size_x = 256) in;
+#define TILE 256
 
 layout(std430, binding = 0) readonly buffer StateIn { vec4 stateIn[]; };
 layout(std430, binding = 1) writeonly buffer StateOut { vec4 stateOut[]; };
 
 uniform int uN;
+uniform int uRowBegin;     // first agent row of this dispatch
+uniform int uRowEnd;       // one past the last row
 uniform float uDt;
 uniform float uJ;
 uniform float uK;
@@ -21,27 +28,40 @@ const float kCursorEps = 1e-3;   // r = |d| + 1e-3
 const float kCursorRange = 2.5;  // if (r < R * 2.5)
 const float kTau = 6.28318530717958647692;
 
-void main() {
-    int i = int(gl_GlobalInvocationID.x);
-    if (i >= uN) return;
+shared vec4 tile[TILE];  // x, y, cos θ, sin θ
 
-    vec4 si = stateIn[i];
+void main() {
+    // Every invocation takes part in the tile loads and barriers, even rows outside the range.
+    int i = uRowBegin + int(gl_GlobalInvocationID.x);
+    bool inRange = i < uRowEnd;  // ("active" is a reserved word in GLSL)
+    vec4 si = stateIn[min(i, uN - 1)];
     float ci = cos(si.z), sn = sin(si.z);
     vec2 v = vec2(0.0);
     float d = 0.0;
-    for (int j = 0; j < uN; j++) {
-        // j == i contributes exactly 0 (dx = dy = 0, sin 0 = 0), so no branch needed.
-        vec4 sj = stateIn[j];
-        vec2 dxy = sj.xy - si.xy;
-        float r2 = dot(dxy, dxy) + kSoftening;
-        float r = sqrt(r2);
-        float cj = cos(sj.z), sj_ = sin(sj.z);
-        float cosD = cj * ci + sj_ * sn;  // cos(θj − θi)
-        float sinD = sj_ * ci - cj * sn;  // sin(θj − θi)
-        float a = (1.0 + uJ * cosD) / r - 1.0 / r2;
-        v += dxy * a;
-        d += sinD / r;
+
+    for (int base = 0; base < uN; base += TILE) {
+        int j = base + int(gl_LocalInvocationID.x);
+        if (j < uN) {
+            vec4 sj = stateIn[j];
+            tile[gl_LocalInvocationID.x] = vec4(sj.xy, cos(sj.z), sin(sj.z));
+        }
+        barrier();
+        int count = min(TILE, uN - base);
+        for (int k = 0; k < count; k++) {
+            if (base + k == i) continue;  // self term is exactly 0 in the model; skip rounding residue
+            vec4 t = tile[k];
+            vec2 dxy = t.xy - si.xy;
+            float r2 = dot(dxy, dxy) + kSoftening;
+            float invR = inversesqrt(r2);
+            float cosD = t.z * ci + t.w * sn;  // cos(θj − θi)
+            float sinD = t.w * ci - t.z * sn;  // sin(θj − θi)
+            float a = (1.0 + uJ * cosD) * invR - invR * invR;  // (1 + J cos)/r − 1/r²
+            v += dxy * a;
+            d += sinD * invR;
+        }
+        barrier();
     }
+    if (!inRange) return;
 
     float invN = 1.0 / float(uN);
     vec2 u = v * invN;
