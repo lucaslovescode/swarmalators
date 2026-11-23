@@ -61,6 +61,11 @@ public:
 
     int N() const { return n_; }
 
+    // Rewind snapshots: slots in one big GPU buffer, copied GPU-side (no readback).
+    int HistoryCapacity() const { return histCap_; }  // slots available at the current N
+    void SaveSnapshot(int slot);   // current state -> slot
+    void LoadSnapshot(int slot);   // slot -> current state (abandons any partial step)
+
 private:
     static constexpr int kRing = 3;  // reduction results / timer queries in flight
 
@@ -80,6 +85,9 @@ private:
     int n_ = 0;
     int rowsDone_ = 0;  // rows of the in-progress step already written to buf_[1 - cur_]
     unsigned int partials_ = 0;
+    unsigned int hist_ = 0;          // snapshot storage
+    long long histBytes_ = 0;
+    int histCap_ = 0;
     int generation_ = 0;  // bumped on Upload: drop reductions of a replaced state
 
     struct Slot {

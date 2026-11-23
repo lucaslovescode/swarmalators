@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 
+#include "model.h"
 #include "external/glad.h"  // raylib's GL loader (function pointers are exported by libraylib)
 #include "raylib.h"
 #include "rlgl.h"
@@ -62,6 +63,7 @@ SimGPU::~SimGPU() {
     for (auto& t : timers_)
         if (t.query) glDeleteQueries(1, &t.query);
     if (vao_) rlUnloadVertexArray(vao_);
+    if (hist_) rlUnloadShaderBuffer(hist_);
     for (unsigned int p : {stepProg_, reduceProg_, drawProg_})
         if (p) rlUnloadShaderProgram(p);
 }
@@ -113,6 +115,15 @@ bool SimGPU::Load(const char* shaderDir) {
     vao_ = rlLoadVertexArray();  // empty VAO: core profile needs one bound to draw
     for (auto& s : ring_) s.result = rlLoadShaderBuffer(kResultVec4 * 4 * sizeof(float), nullptr, RL_DYNAMIC_READ);
     for (auto& t : timers_) glGenQueries(1, &t.query);
+
+    // Rewind storage, allocated once and shared by every N (capacity = bytes / snapshot size).
+    while (glGetError() != GL_NO_ERROR) {}
+    for (long long bytes = model::kHistoryBytes; bytes >= (8ll << 20) && !hist_; bytes /= 2) {
+        hist_ = rlLoadShaderBuffer((unsigned)bytes, nullptr, RL_DYNAMIC_COPY);
+        if (hist_ && glGetError() != GL_NO_ERROR) { rlUnloadShaderBuffer(hist_); hist_ = 0; }
+        if (hist_) histBytes_ = bytes;
+    }
+    TraceLog(LOG_INFO, "GPU: rewind history buffer %lld MB", histBytes_ >> 20);
     return true;
 }
 
@@ -131,6 +142,7 @@ void SimGPU::Upload(const SimCPU& cpu) {
         partials_ = rlLoadShaderBuffer(Groups(N) * 2 * 4 * sizeof(float), nullptr, RL_DYNAMIC_COPY);
         n_ = N;
         perRowMs_ = 0;  // cost per row scales with N: re-measure
+        histCap_ = (int)std::min<long long>(model::kHistoryMaxSnapshots, histBytes_ / (16ll * N));
     }
     cur_ = 0;
     rowsDone_ = 0;
@@ -241,6 +253,20 @@ double SimGPU::PerRowMs() {
 }
 
 void SimGPU::Finish() { glFinish(); }
+
+void SimGPU::SaveSnapshot(int slot) {
+    if (!hist_ || slot < 0 || slot >= histCap_) return;
+    const unsigned bytes = (unsigned)(16ll * n_);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);  // the step's shader writes, before the copy reads
+    rlCopyShaderBuffer(hist_, buf_[cur_], (unsigned)((long long)slot * bytes), 0, bytes);
+}
+
+void SimGPU::LoadSnapshot(int slot) {
+    if (!hist_ || slot < 0 || slot >= histCap_) return;
+    const unsigned bytes = (unsigned)(16ll * n_);
+    rlCopyShaderBuffer(buf_[cur_], hist_, 0, (unsigned)((long long)slot * bytes), bytes);
+    rowsDone_ = 0;
+}
 
 double SimGPU::StepMs() { return PerRowMs() * n_; }
 

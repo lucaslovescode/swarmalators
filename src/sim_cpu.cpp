@@ -80,6 +80,18 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
     }
 }
 
+void SimCPU::getState(double* out) const {
+    for (int i = 0; i < n_; i++) {
+        out[4 * i] = x_[i]; out[4 * i + 1] = y_[i]; out[4 * i + 2] = th_[i]; out[4 * i + 3] = w_[i];
+    }
+}
+
+void SimCPU::setState(const double* in) {
+    for (int i = 0; i < n_; i++) {
+        x_[i] = in[4 * i]; y_[i] = in[4 * i + 1]; th_[i] = in[4 * i + 2]; w_[i] = in[4 * i + 3];
+    }
+}
+
 void SimCPU::quantizeToFloat() {
     for (auto* v : {&x_, &y_, &th_, &w_})
         for (double& d : *v) d = (double)(float)d;

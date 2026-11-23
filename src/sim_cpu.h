@@ -25,6 +25,10 @@ public:
     // One forward-Euler step.
     void step(double dt, double J, double K, double F, double R, const CursorInput& cursor);
 
+    // Full state as 4·N doubles (x, y, θ, ω per agent), for rewind snapshots.
+    void getState(double* out) const;
+    void setState(const double* in);
+
     // Round the state to float32, so a GPU sim uploaded from it starts from the identical state.
     void quantizeToFloat();
 

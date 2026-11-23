@@ -16,6 +16,7 @@
 #include "rlgl.h"
 #include "sim_cpu.h"
 #include "sim_gpu.h"
+#include "history.h"
 #include "ui.h"
 
 namespace {
@@ -39,6 +40,7 @@ struct Args {
     int winW = 1280, winH = 800;
     int n = 0;  // dev: initial N override (0 = default)
     double zoom = 1.0;  // dev: initial zoom
+    int rewindFrames = 0;  // dev: act as if ← is held for the last K frames of --shot
 };
 
 Args ParseArgs(int argc, char** argv) {
@@ -58,6 +60,7 @@ Args ParseArgs(int argc, char** argv) {
         else if (!std::strcmp(s, "--size")) std::sscanf(next(), "%dx%d", &a.winW, &a.winH);
         else if (!std::strcmp(s, "--n")) a.n = std::atoi(next());
         else if (!std::strcmp(s, "--zoom")) a.zoom = std::atof(next());
+        else if (!std::strcmp(s, "--rewind-frames")) a.rewindFrames = std::atoi(next());
         else if (!std::strcmp(s, "--validate")) {
             a.validate = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') a.validateSteps = std::atoi(next());
@@ -70,7 +73,7 @@ Args ParseArgs(int argc, char** argv) {
                         "  --sanity [steps]  headless: run every preset at N=400 and check order parameters\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
-                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z]\n");
+                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K]\n");
             std::exit(0);
         }
     }
@@ -271,6 +274,49 @@ int RunValidate(const Args& args) {
                     sliceOk ? "PASS (bit-identical)" : "FAIL");
     }
     allOk = allOk && sliceOk;
+
+    // Rewind snapshots: restore must be exact, and re-running from a restored state must
+    // reproduce the original trajectory bit for bit (same state + params -> same result).
+    bool rewindOk = true;
+    {
+        auto maxDiff = [](const std::vector<float>& a, const std::vector<float>& b) {
+            double m = 0;
+            for (size_t i = 0; i < a.size(); i++) m = std::max(m, (double)std::fabs(a[i] - b[i]));
+            return m;
+        };
+        CursorInput cur;
+        SimCPU init(args.seed + 7);
+        init.init(1000, 0.2);
+        gpu.Upload(init);
+        std::vector<float> at10, at20, restored, rerun;
+        for (int s = 0; s < 20; s++) {
+            gpu.Step(1, model::kDt, 1.0, -0.5, def.F, def.R, cur);
+            gpu.SaveSnapshot(s);
+            if (s == 9) gpu.Readback(at10);
+        }
+        gpu.Readback(at20);
+        gpu.LoadSnapshot(9);
+        gpu.Readback(restored);
+        gpu.Step(10, model::kDt, 1.0, -0.5, def.F, def.R, cur);
+        gpu.Readback(rerun);
+        const double dRestore = maxDiff(at10, restored), dRerun = maxDiff(at20, rerun);
+
+        SimCPU big(args.seed + 8);  // N = 50,000: highest slot = largest copy offsets
+        big.init(model::kNMaxGpu, 0.0);
+        gpu.Upload(big);
+        std::vector<float> b0, b1;
+        gpu.Readback(b0);
+        const int last = gpu.HistoryCapacity() - 1;
+        gpu.SaveSnapshot(last);
+        gpu.Step(1, model::kDt, 1.0, 0.0, def.F, def.R, cur);
+        gpu.LoadSnapshot(last);
+        gpu.Readback(b1);
+        const double dBig = maxDiff(b0, b1);
+        rewindOk = dRestore == 0 && dRerun == 0 && dBig == 0 && last > 0;
+        std::printf("rewind: restore %.1e, re-run 10 steps %.1e, N=50,000 slot %d of %d %.1e  %s\n", dRestore, dRerun,
+                    last, last + 1, dBig, rewindOk ? "PASS (bit-identical)" : "FAIL");
+    }
+    allOk = allOk && rewindOk;
     const bool reduceOk = reduceErr < kReduceTol;
     std::printf("reduce.comp vs double reference (COM, S+, S-, R), all cases: max error %.2e  %s\n", reduceErr,
                 reduceOk ? "PASS" : "FAIL");
@@ -378,10 +424,45 @@ int main(int argc, char** argv) {
     ui.trails = args.shotTrails;
     if (args.n > 0) ui.P.N = std::clamp(args.n, model::kNMin, ui.nMax);
     double camX = 0, camY = 0;
+
+    // --- rewind history (addition to the reference): one snapshot per frame that advanced ---
+    HistoryRing hist;
+    std::vector<double> cpuHist;  // CPU-mode snapshot storage (GPU mode keeps them on the GPU)
+    long long simSteps = 0;       // steps since the last (re)initialization
+    int histPos = 0;              // 0 = live, k = showing the k-th newest snapshot
+    bool scrubbing = false;       // History slider held (from the panel, last frame)
+    auto saveSnapshot = [&]() {
+        const int slot = hist.Push(simSteps);
+        if (slot < 0) return;
+        if (useGpu) gpu.SaveSnapshot(slot);
+        else sim.getState(&cpuHist[(size_t)slot * 4 * sim.N()]);
+    };
+    auto loadSnapshot = [&](int k) {
+        const int slot = hist.SlotBack(k);
+        if (useGpu) gpu.LoadSnapshot(slot);
+        else sim.setState(&cpuHist[(size_t)slot * 4 * sim.N()]);
+    };
+    // Start a fresh history holding just the current state.
+    auto resetHistory = [&]() {
+        int cap;
+        if (useGpu) {
+            cap = gpu.HistoryCapacity();
+        } else {
+            cap = (int)std::min<long long>(model::kHistoryMaxSnapshots, model::kHistoryBytes / (32ll * sim.N()));
+            const size_t need = (size_t)cap * 4 * sim.N();
+            if (cpuHist.size() != need) cpuHist.assign(need, 0.0);
+        }
+        hist.Reset(cap);
+        simSteps = 0;
+        histPos = 0;
+        saveSnapshot();
+    };
+
     auto init = [&]() {
         sim.init((int)ui.P.N, ui.P.S);
         if (useGpu) gpu.Upload(sim);
         camX = 0; camY = 0;
+        resetHistory();
     };
     init();
 
@@ -445,6 +526,19 @@ int main(int argc, char** argv) {
         if (IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();
         if (IsKeyPressed(KEY_ESCAPE) && IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE)) ToggleBorderlessWindowed();
 
+        // --- rewind: hold ← / → to move through the history (Shift ×4), or drag the History slider ---
+        const bool rewindKey = IsKeyDown(KEY_LEFT) ||
+                               (!args.shot.empty() && frame >= args.shotFrames - args.rewindFrames - 1);
+        const bool forwardKey = IsKeyDown(KEY_RIGHT);
+        const bool reviewing = rewindKey || forwardKey || scrubbing;  // the sim holds still meanwhile
+        {
+            const int rate = (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) ? model::kRewindFastFactor : 1;
+            int pos = histPos;
+            if (rewindKey) pos = std::min(pos + rate, hist.Count() - 1);
+            if (forwardKey) pos = std::max(pos - rate, 0);
+            if (pos != histPos) { histPos = pos; loadSnapshot(histPos); }
+        }
+
         // --- camera follows the center of mass ---
         {
             double mx = camX, my = camY;
@@ -457,7 +551,12 @@ int main(int argc, char** argv) {
         cursor.y = (lastPY - H / 2.0) / scale + camY;
 
         // --- simulate ---
-        if (!ui.paused) {
+        if (!ui.paused && !reviewing) {
+            if (histPos > 0) {  // resuming from an earlier point: its old future is discarded
+                hist.DropNewest(histPos);
+                simSteps = hist.StepBack(0);
+                histPos = 0;
+            }
             const int want = std::max(1, (int)std::lround(model::kStepsPerSpeed * ui.P.V));
             if (useGpu) {
                 // The reference's 12 ms compute budget, measured with GPU timer queries. At large N
@@ -476,6 +575,10 @@ int main(int argc, char** argv) {
                 cpuStepMs = (NowMs() - t0) / lastSteps;
             }
             perfSteps += lastSteps;
+            if (lastSteps > 0) {
+                simSteps += lastSteps;
+                saveSnapshot();
+            }
         }
         if (useGpu) gpu.Reduce();  // COM + order parameters of this frame's state, read back later
 
@@ -545,6 +648,9 @@ int main(int argc, char** argv) {
         hud.zoom = zoom;
         UiHud({0, 0, (float)W, (float)H}, hud);
 
+        ui.histCount = hist.Count();
+        ui.histPos = histPos;
+        ui.histBack = hist.Count() > 0 ? (hist.StepBack(0) - hist.StepBack(histPos)) * model::kDt : 0.0;
         const UiActions act = UiPanel({(float)W, 0, (float)model::kPanelWidth, (float)H}, ui);
         EndDrawing();
 
@@ -569,6 +675,13 @@ int main(int argc, char** argv) {
         } else if (act.refreq) {
             sim.setFreqs(ui.P.S);  // draws new ω (and, in CPU mode, applies it)
             if (useGpu) gpu.SetOmega(sim.omega());
+            // Snapshots carry ω, so restoring across a σ change would bring the old ω back: restart.
+            resetHistory();
+        }
+        scrubbing = act.scrubbing;
+        if (act.scrubTo >= 0 && !(act.reinit || act.reset || act.refreq)) {
+            const int pos = std::clamp(act.scrubTo, 0, std::max(0, hist.Count() - 1));
+            if (pos != histPos) { histPos = pos; loadSnapshot(histPos); }
         }
     }
 

@@ -17,6 +17,10 @@ struct UiState {
     bool paused = false;
     bool trails = false;
     int nMax = model::kNMaxGpu;  // N slider max (kNMaxCpu in --cpu mode)
+    // rewind (set by main each frame)
+    int histCount = 0;     // snapshots available
+    int histPos = 0;       // 0 = live, k = k snapshots back
+    double histBack = 0;   // model time back from the newest snapshot
 };
 
 // What the panel asked for this frame (applied by main after drawing).
@@ -26,6 +30,8 @@ struct UiActions {
     bool reset = false;         // Reset button
     bool togglePause = false;
     bool toggleTrails = false;
+    int scrubTo = -1;           // History slider moved to this position (snapshots back)
+    bool scrubbing = false;     // History slider held
 };
 
 struct HudValues {

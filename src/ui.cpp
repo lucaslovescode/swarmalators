@@ -61,7 +61,7 @@ Texture2D MakeDiscTexture() {
 
 const char* kAllText =
     " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz"
-    "{|}~ θσΣΔωφ·→−±≈ẋ×–";
+    "{|}~ θσΣΔωφ·→←−±≈ẋ×–";
 
 Font LoadUiFont(const char* file, int size) {
     const char* path = TextFormat("%sassets/fonts/%s", GetApplicationDirectory(), file);
@@ -295,6 +295,36 @@ bool LogNSlider(float x, float& y, float w, double& N, int nMax) {
     return changed;
 }
 
+// History scrub slider: left = oldest snapshot, right = live. Sets act.scrubTo / act.scrubbing.
+void HistorySlider(float x, float& y, float w, const UiState& s, UiActions& act) {
+    static bool held = false;  // press started on this slider
+    Text(F.body13, "History", x, y + 1, pal::fg);
+    const char* out = s.histPos == 0 ? "live" : TextFormat("−%.1f t", s.histBack);
+    Text(F.mono12, out, x + w - TextW(F.mono12, out), y + 2, s.histPos == 0 ? pal::muted : pal::accent);
+    y += kCtrlLabelH + kCtrlGap;
+
+    const Rectangle r = {x, y, w, kSliderH};
+    const int span = std::max(1, s.histCount - 1);
+    const float t = 1.f - (float)s.histPos / span;
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(GetMousePosition(), r)) held = true;
+    if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) held = false;
+    float ft = t;
+    if (s.histCount > 1) {
+        GuiSliderPro(r, nullptr, nullptr, &ft, 0.f, 1.f, (int)(2 * kThumbR));
+        if (ft != t) act.scrubTo = (int)std::lround((1.f - ft) * span);
+        act.scrubbing = held;
+    }
+    const float tx0 = x + kThumbR, tx1 = x + w - kThumbR, cy = y + kSliderH / 2;
+    const float tx = tx0 + t * (tx1 - tx0);
+    const bool hover = s.histCount > 1 && CheckCollisionPointRec(GetMousePosition(), r);
+    DrawRectangleRounded({x, cy - kTrackH / 2, w, kTrackH}, 1.0f, 6, pal::line);
+    DrawRectangleRounded({x, cy - kTrackH / 2, tx - x, kTrackH}, 1.0f, 6, s.histCount > 1 ? pal::accent : pal::line);
+    const float tr = kThumbR + (hover ? 1.0f : 0.0f);
+    DrawTexturePro(gDisc, {0, 0, (float)gDisc.width, (float)gDisc.height}, {tx - tr, cy - tr, 2 * tr, 2 * tr},
+                   {0, 0}, 0, s.histCount > 1 ? pal::accent : pal::muted);
+    y += kSliderH;
+}
+
 // .ctrl: label + value on one row, slider underneath. With `stepper`, − / + buttons next to the
 // value nudge it by one `step`. Returns true when the value changed.
 bool SliderCtrl(float x, float& y, float w, const char* label, double& v, double mn, double mx,
@@ -471,6 +501,8 @@ UiActions UiPanel(Rectangle area, UiState& s) {
     y += kGroupGap;
     SliderCtrl(x, y, w, "Speed", P.V, 0.2, 3, 0.1, 1);
     y += kGroupGap;
+    HistorySlider(x, y, w, s, act);
+    y += kGroupGap;
     {
         const float bw = (w - 2 * kBtnGap) / 3;
         if (Button({x, y, bw, kBtnH}, s.paused ? "Play" : "Pause", s.paused, TEXT_ALIGN_CENTER))
@@ -481,7 +513,8 @@ UiActions UiPanel(Rectangle area, UiState& s) {
         y += kBtnH + kGroupGap;
     }
     {
-        std::vector<Piece> keys = {{"Space pause · R reset · T trails · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom", &F.mono11, pal::muted}};
+        std::vector<Piece> keys = {{"Space pause · R reset · T trails · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom · "
+                                   "Hold ← rewind, → forward (Shift ×4)", &F.mono11, pal::muted}};
         const float lh = 17.6f;  // 11px × 1.6
         y += DrawWrapped(keys, x, y, w, lh, true) * lh;
     }

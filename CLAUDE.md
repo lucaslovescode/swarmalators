@@ -35,7 +35,7 @@ cmake -B build-dbg -DCMAKE_BUILD_TYPE=Debug && cmake --build build-dbg -j
   (CPU rounded to float every step). Close encounters amplify rounding, so some seeds exceed 1e-3 at
   200 steps even for the baseline; those show as PASS* when within 10x of it. It also checks reduce.comp
   against a double computation over the same GPU state. `--cpu` forces the CPU sim (Phase 1 renderer).
-  Dev-only flags: `--seed S`, `--size WxH`, `--shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z]`
+  Dev-only flags: `--seed S`, `--size WxH`, `--shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K]`
   (`--shot` logs a `PERF:` line with FPS and GPU step time; `--n` is clamped to the N slider range).
 
 ## Model (must match the reference exactly)
@@ -88,6 +88,17 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
 - N slider: log-mapped 50 → 50,000 (step 10 below 1000, 2 significant digits above); `--cpu` keeps the
   reference's 50 → 1000. HUD line above S±: fps, steps/frame, GPU ms per full step.
 - Dot radius floor: 2.2 px up to N = 1000 (reference), then 2.2·sqrt(1000/N), never below 1.2 px.
+
+## Rewind (addition, user request, not in the reference)
+
+- A snapshot of the full state (vec4 per agent, ω included) after every frame that completed a step,
+  in a ring (`src/history.h`). GPU: one 256 MB SSBO, GPU-side copies; CPU (`--cpu`): RAM, same cap.
+  Capacity = min(3600, 256 MB / snapshot), e.g. 3600 at N ≤ ~4,600, ~335 at 50,000.
+- Hold ← / → (Shift ×4) or drag the History slider; the sim holds while reviewing. Resuming continues from
+  the shown snapshot and drops its old future. J, K, σ, F, R are **not** restored (current settings apply).
+- Re-init (Reset, preset, N) and σ changes clear the history (snapshots carry ω, so crossing a σ change
+  would silently restore the old ω).
+- `--validate` checks restore and re-run are bit-identical, including the last slot at N = 50,000.
 
 ## View & look
 

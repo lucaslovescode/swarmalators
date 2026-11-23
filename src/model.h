@@ -45,6 +45,11 @@ constexpr int kNMaxCpu = 1000;            // reference N slider max: the CPU (--
 constexpr int kNMaxGpu = 50000;           // GPU path (CLAUDE.md Phase 4: ≥ 50,000), log-mapped slider
 constexpr int kNStepSmall = 10;           // reference step below 1000; 2 significant digits above
 
+// --- rewind (addition, not in the reference: user request) ---
+constexpr long long kHistoryBytes = 256ll << 20;  // snapshot memory cap (GPU buffer / CPU RAM)
+constexpr int kHistoryMaxSnapshots = 3600;        // 60 s of frames at 60 fps when N is small
+constexpr int kRewindFastFactor = 4;              // Shift + ←/→
+
 // --- zoom (addition, not in the reference: user request) ---
 // The view scale is min(W, H) / 3.2 × zoom, zoomed about the canvas center (the camera follows the COM).
 constexpr double kZoomStep = 1.1;         // per mouse-wheel notch / key press
