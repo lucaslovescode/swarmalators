@@ -25,6 +25,9 @@ public:
     // One forward-Euler step.
     void step(double dt, double J, double K, double F, double R, const CursorInput& cursor);
 
+    // Round the state to float32, so a GPU sim uploaded from it starts from the identical state.
+    void quantizeToFloat();
+
     void centerOfMass(double& mx, double& my) const;
     OrderParams orderParams() const;
 

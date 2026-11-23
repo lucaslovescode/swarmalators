@@ -30,6 +30,10 @@ cmake -B build-dbg -DCMAKE_BUILD_TYPE=Debug && cmake --build build-dbg -j
 - UI fonts (DejaVu Sans / Sans Mono, Bitstream Vera license) live in `assets/fonts/` and are copied
   next to the executable like `shaders/`. The reference's web fonts aren't shipped with it.
 - `./build/swarmalator --sanity [steps]` runs every preset headless and checks the sanity criteria below.
+- `--validate [steps]` (needs GL 4.3) runs CPU vs GPU from the same float-rounded state. Besides the
+  200-step error it prints the 1-step error (the real model check, ~1e-7) and a float32 baseline
+  (CPU rounded to float every step). Close encounters amplify rounding, so some seeds exceed 1e-3 at
+  200 steps even for the baseline; those show as PASS* when within 10x of it. `--cpu` forces the CPU sim.
   Dev-only flags: `--seed S`, `--size WxH`, `--shot file.png [--frames N] [--preset i] [--cursor] [--trails]`.
 
 ## Model (must match the reference exactly)

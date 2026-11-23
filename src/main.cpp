@@ -1,5 +1,6 @@
 // Swarmalator Field: native port of reference/swarmalator_reference.html.
-// Phase 1: double-precision CPU simulation (sim_cpu) + raylib/raygui rendering.
+// Physics runs on the GPU (sim_gpu, compute shaders); sim_cpu is the double-precision reference,
+// used by --validate, --sanity and the --cpu fallback.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -8,11 +9,13 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <vector>
 
 #include "model.h"
 #include "raylib.h"
 #include "rlgl.h"
 #include "sim_cpu.h"
+#include "sim_gpu.h"
 #include "ui.h"
 
 namespace {
@@ -22,6 +25,9 @@ constexpr double kTau = 6.283185307179586476925286766559;
 struct Args {
     bool sanity = false;
     int sanitySteps = 4000;
+    bool validate = false;
+    int validateSteps = 200;
+    bool cpu = false;  // force the CPU simulation
     uint64_t seed = 0;
     bool seeded = false;
     // dev: render N frames, save a screenshot, exit
@@ -48,9 +54,15 @@ Args ParseArgs(int argc, char** argv) {
         else if (!std::strcmp(s, "--cursor")) a.shotCursor = true;
         else if (!std::strcmp(s, "--trails")) a.shotTrails = true;
         else if (!std::strcmp(s, "--size")) std::sscanf(next(), "%dx%d", &a.winW, &a.winH);
-        else if (!std::strcmp(s, "--cpu")) { /* Phase 1 is CPU-only */ }
+        else if (!std::strcmp(s, "--validate")) {
+            a.validate = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') a.validateSteps = std::atoi(next());
+        }
+        else if (!std::strcmp(s, "--cpu")) a.cpu = true;
         else if (!std::strcmp(s, "--help") || !std::strcmp(s, "-h")) {
-            std::printf("usage: swarmalator [--seed S] [--sanity [steps]]\n"
+            std::printf("usage: swarmalator [--cpu] [--seed S] [--sanity [steps]] [--validate [steps]]\n"
+                        "  --cpu             use the CPU reference simulation instead of compute shaders\n"
+                        "  --validate [steps] run CPU and GPU from the same state (default 200 steps), print max error\n"
                         "  --sanity [steps]  headless: run every preset at N=400 and check order parameters\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
@@ -112,6 +124,134 @@ int RunSanity(const Args& args) {
     }
     std::printf("\n%s\n", allOk ? "All sanity checks passed." : "Some sanity checks FAILED.");
     return allOk ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// --validate: CPU (double) vs GPU (float) from the same initial state (CLAUDE.md Phase 2)
+// ---------------------------------------------------------------------------------------------
+constexpr double kValidateTol = 1e-3;      // CLAUDE.md: expect < 1e-3 after 200 steps
+constexpr double kOneStepTol = 1e-5;       // after 1 step only float rounding (~1e-7) separates them
+constexpr double kFloatLimitedFactor = 10; // GPU error within 10x of the float-rounding baseline
+
+struct MaxErr { double x = 0, th = 0; };
+
+// Max |Δx| (over x and y) and |Δθ| (mod 2π: the GPU wraps θ, the CPU reference doesn't)
+MaxErr Compare(const std::vector<float>& g, const SimCPU& ref) {
+    MaxErr e;
+    for (int i = 0; i < ref.N(); i++) {
+        e.x = std::max({e.x, std::fabs(g[4 * i] - ref.x()[i]), std::fabs(g[4 * i + 1] - ref.y()[i])});
+        e.th = std::max(e.th, std::fabs(std::remainder(g[4 * i + 2] - ref.theta()[i], kTau)));
+    }
+    return e;
+}
+
+int RunValidate(const Args& args) {
+    SetConfigFlags(FLAG_WINDOW_HIDDEN);
+    InitWindow(64, 64, "swarmalator validate");
+    SimGPU gpu;
+    if (!gpu.Load(TextFormat("%sshaders/", GetApplicationDirectory()))) {
+        std::printf("validate: GPU simulation unavailable (needs OpenGL 4.3 + shaders/step.comp)\n");
+        CloseWindow();
+        return 2;
+    }
+    struct Case { const char* name; int N; double J, K, S; bool cursor; };
+    std::vector<Case> cases;
+    for (const auto& p : model::kPresets) cases.push_back({p.name, 400, p.J, p.K, 0.0, false});
+    cases.push_back({"Phase wave, sigma=0.5", 400, 1.0, 0.0, 0.5, false});
+    cases.push_back({"Phase wave + cursor", 400, 1.0, 0.0, 0.0, true});
+    cases.push_back({"Active wave, N=1000", 1000, 1.0, -0.75, 0.0, false});
+
+    const model::Params def;
+    const int steps = std::max(1, args.validateSteps);
+    std::printf("validate: %d steps, dt=%.2f, seed=%llu, tolerance %.0e\n", steps, model::kDt,
+                (unsigned long long)args.seed, kValidateTol);
+    std::printf("GL: %s\n\n", GpuDescription());
+    std::printf("columns: 1-step max error | max |dx|, |dth| after %d steps | same for the float32 baseline\n\n",
+                steps);
+    std::printf("%-24s %5s   %9s   %10s %10s   %10s %10s   %s\n", "case", "N", "1-step", "max|dx|",
+                "max|dth|", "base|dx|", "base|dth|", "result");
+    bool allOk = true, anyLimited = false;
+    std::vector<float> g;
+    for (size_t c = 0; c < cases.size(); c++) {
+        const Case& k = cases[c];
+        SimCPU cpu(args.seed + c);
+        cpu.init(k.N, k.S);
+        cpu.quantizeToFloat();  // identical starting state on both sides
+        gpu.Upload(cpu);
+        // Baseline: the same double sim, but rounded to float32 after every step. It shows how far
+        // float rounding alone carries the trajectory away from the exact one.
+        SimCPU base = cpu;
+        CursorInput cur;
+        if (k.cursor) { cur.active = true; cur.x = 0.3; cur.y = 0.2; }
+        auto advance = [&](int n) {
+            for (int s = 0; s < n; s++) {
+                cpu.step(model::kDt, k.J, k.K, def.F, def.R, cur);
+                base.step(model::kDt, k.J, k.K, def.F, def.R, cur);
+                base.quantizeToFloat();
+            }
+            gpu.Step(n, model::kDt, k.J, k.K, def.F, def.R, cur);
+            gpu.Readback(g);
+        };
+        advance(1);
+        const MaxErr e1 = Compare(g, cpu);
+        if (steps > 1) advance(steps - 1);
+        const MaxErr e = Compare(g, cpu);
+        MaxErr b;
+        for (int i = 0; i < k.N; i++) {
+            b.x = std::max({b.x, std::fabs(base.x()[i] - cpu.x()[i]), std::fabs(base.y()[i] - cpu.y()[i])});
+            b.th = std::max(b.th, std::fabs(std::remainder(base.theta()[i] - cpu.theta()[i], kTau)));
+        }
+        const bool stepOk = e1.x < kOneStepTol && e1.th < kOneStepTol;
+        const bool strict = e.x < kValidateTol && e.th < kValidateTol;
+        const bool limited = !strict &&
+                             e.x < std::max(kValidateTol, kFloatLimitedFactor * b.x) &&
+                             e.th < std::max(kValidateTol, kFloatLimitedFactor * b.th);
+        const bool ok = stepOk && (strict || limited);
+        anyLimited = anyLimited || (ok && limited);
+        std::printf("%-24s %5d   %9.1e   %10.3e %10.3e   %10.3e %10.3e   %s\n", k.name, k.N,
+                    std::max(e1.x, e1.th), e.x, e.th, b.x, b.th,
+                    !ok ? "FAIL" : strict ? "PASS" : "PASS*");
+        allOk = allOk && ok;
+    }
+    if (anyLimited)
+        std::printf("\nPASS* = above %.0e, but within %.0fx of the float32 baseline: the dynamics amplify\n"
+                    "rounding (close encounters), not a model mismatch. The 1-step error is the model check.\n",
+                    kValidateTol, kFloatLimitedFactor);
+    std::printf("\n%s\n", allOk ? "GPU matches the CPU reference." : "GPU/CPU mismatch above tolerance.");
+    CloseWindow();
+    return allOk ? 0 : 1;
+}
+
+// COM and order parameters from a float state array (x, y, θ, ω per agent).
+void ComFromState(const std::vector<float>& s, int N, double& mx, double& my) {
+    mx = 0; my = 0;
+    for (int i = 0; i < N; i++) { mx += s[4 * i]; my += s[4 * i + 1]; }
+    if (N > 0) { mx /= N; my /= N; }
+}
+
+OrderParams OrderFromState(const std::vector<float>& s, int N) {
+    double mx, my;
+    ComFromState(s, N, mx, my);
+    double pr = 0, pi = 0, mr = 0, mi = 0, sr = 0, si = 0;
+    for (int i = 0; i < N; i++) {
+        const double th = s[4 * i + 2];
+        const double phi = std::atan2(s[4 * i + 1] - my, s[4 * i] - mx);
+        pr += std::cos(phi + th); pi += std::sin(phi + th);
+        mr += std::cos(phi - th); mi += std::sin(phi - th);
+        sr += std::cos(th); si += std::sin(th);
+    }
+    OrderParams o;
+    if (N > 0) { o.Splus = std::hypot(pr, pi) / N; o.Sminus = std::hypot(mr, mi) / N; o.R = std::hypot(sr, si) / N; }
+    return o;
+}
+
+void StateFromCpu(const SimCPU& cpu, std::vector<float>& s) {
+    const int N = cpu.N();
+    s.resize(4 * (size_t)N);
+    for (int i = 0; i < N; i++) {
+        s[4 * i] = (float)cpu.x()[i]; s[4 * i + 1] = (float)cpu.y()[i];
+        s[4 * i + 2] = (float)cpu.theta()[i]; s[4 * i + 3] = (float)cpu.omega()[i];
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -177,6 +317,7 @@ double NowMs() {
 int main(int argc, char** argv) {
     const Args args = ParseArgs(argc, argv);
     if (args.sanity) return RunSanity(args);
+    if (args.validate) return RunValidate(args);
 
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
     InitWindow(args.winW, args.winH, "Swarmalator Field");
@@ -191,8 +332,13 @@ int main(int argc, char** argv) {
     const HueLut lut;
     const Texture2D dotTex = UiDiscTexture();
 
+    // GPU simulation unless --cpu or compute shaders are unavailable (then the CPU reference runs).
+    SimGPU gpu;
+    const bool useGpu = !args.cpu && gpu.Load(TextFormat("%sshaders/", GetApplicationDirectory()));
+    TraceLog(LOG_INFO, "SIM: %s simulation", useGpu ? "GPU (compute shader)" : "CPU (reference)");
+
     UiState ui;
-    SimCPU sim(args.seed);
+    SimCPU sim(args.seed);  // CPU reference: the simulation in --cpu mode, the RNG/initializer otherwise
     if (args.shotPreset >= 0 && args.shotPreset < model::kNumPresets) {
         ui.P.J = model::kPresets[args.shotPreset].J;
         ui.P.K = model::kPresets[args.shotPreset].K;
@@ -201,6 +347,7 @@ int main(int argc, char** argv) {
     double camX = 0, camY = 0;
     auto init = [&]() {
         sim.init((int)ui.P.N, ui.P.S);
+        if (useGpu) gpu.Upload(sim);
         camX = 0; camY = 0;
     };
     init();
@@ -215,6 +362,9 @@ int main(int argc, char** argv) {
     bool cursorHidden = false;
     HudValues hud;
     long frame = 0;
+    std::vector<float> state;  // current state for drawing (Phase 2: read back from the GPU)
+    auto fetchState = [&]() { if (useGpu) gpu.Readback(state); else StateFromCpu(sim, state); };
+    fetchState();
 
     while (!WindowShouldClose()) {
         // --- layout ---
@@ -243,7 +393,7 @@ int main(int argc, char** argv) {
 
         // --- keyboard ---
         if (IsKeyPressed(KEY_SPACE)) ui.paused = !ui.paused;
-        if (IsKeyPressed(KEY_R)) init();
+        if (IsKeyPressed(KEY_R)) { init(); fetchState(); }
         if (IsKeyPressed(KEY_T)) ui.trails = !ui.trails;
         if (IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();
         if (IsKeyPressed(KEY_ESCAPE) && IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE)) ToggleBorderlessWindowed();
@@ -251,7 +401,7 @@ int main(int argc, char** argv) {
         // --- camera follows the center of mass ---
         {
             double mx, my;
-            sim.centerOfMass(mx, my);
+            ComFromState(state, (int)(state.size() / 4), mx, my);
             camX += (mx - camX) * model::kCamFollow;
             camY += (my - camY) * model::kCamFollow;
         }
@@ -261,12 +411,17 @@ int main(int argc, char** argv) {
         // --- simulate ---
         if (!ui.paused) {
             const int want = std::max(1, (int)std::lround(model::kStepsPerSpeed * ui.P.V));
-            const double t0 = NowMs();
-            for (int k = 0; k < want; k++) {
-                sim.step(model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor);
-                if (NowMs() - t0 > model::kStepBudgetMs) break;
+            if (useGpu) {
+                gpu.Step(want, model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor);
+            } else {
+                const double t0 = NowMs();
+                for (int k = 0; k < want; k++) {
+                    sim.step(model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor);
+                    if (NowMs() - t0 > model::kStepBudgetMs) break;
+                }
             }
         }
+        fetchState();
 
         // --- draw the canvas (trails fade instead of clearing) ---
         BeginTextureMode(canvas);
@@ -276,19 +431,17 @@ int main(int argc, char** argv) {
             ClearBackground(pal::bg);
         }
         {
-            const int N = sim.N();
+            const int N = (int)(state.size() / 4);
             const double rad = std::clamp(scale * model::kDotScale * std::sqrt(model::kDotRefN / N),
                                           model::kDotMinPx, model::kDotMaxPx);
-            const auto& X = sim.x();
-            const auto& Y = sim.y();
-            const auto& TH = sim.theta();
             const Rectangle src = {0, 0, (float)dotTex.width, (float)dotTex.height};
             const float d = (float)(2 * rad);
             for (int i = 0; i < N; i++) {
-                const double sx = W / 2.0 + (X[i] - camX) * scale, sy = H / 2.0 + (Y[i] - camY) * scale;
+                const double sx = W / 2.0 + (state[4 * i] - camX) * scale;
+                const double sy = H / 2.0 + (state[4 * i + 1] - camY) * scale;
                 if (sx < -10 || sy < -10 || sx > W + 10 || sy > H + 10) continue;
                 DrawTexturePro(dotTex, src, {(float)(sx - rad), (float)(sy - rad), d, d}, {0, 0}, 0,
-                               PhaseColor(lut, TH[i]));
+                               PhaseColor(lut, state[4 * i + 2]));
             }
         }
         if (cursor.active) {
@@ -311,7 +464,7 @@ int main(int argc, char** argv) {
         EndBlendMode();
 
         if (++frame % model::kHudEveryFrames == 0) {
-            const OrderParams o = sim.orderParams();
+            const OrderParams o = OrderFromState(state, (int)(state.size() / 4));
             hud = {true, o.Splus, o.Sminus, o.R};
         }
         UiHud({0, 0, (float)W, (float)H}, hud);
@@ -331,8 +484,13 @@ int main(int argc, char** argv) {
         // --- apply panel actions (the reference handles these as DOM events between frames) ---
         if (act.togglePause) ui.paused = !ui.paused;
         if (act.toggleTrails) ui.trails = !ui.trails;
-        if (act.reinit || act.reset) init();
-        else if (act.refreq) sim.setFreqs(ui.P.S);
+        if (act.reinit || act.reset) {
+            init();
+            fetchState();
+        } else if (act.refreq) {
+            sim.setFreqs(ui.P.S);  // draws new ω (and, in CPU mode, applies it)
+            if (useGpu) gpu.SetOmega(sim.omega());
+        }
     }
 
     if (canvas.id) UnloadRenderTexture(canvas);

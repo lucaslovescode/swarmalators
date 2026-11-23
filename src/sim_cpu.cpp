@@ -80,6 +80,11 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
     }
 }
 
+void SimCPU::quantizeToFloat() {
+    for (auto* v : {&x_, &y_, &th_, &w_})
+        for (double& d : *v) d = (double)(float)d;
+}
+
 void SimCPU::centerOfMass(double& mx, double& my) const {
     mx = 0; my = 0;
     for (int i = 0; i < n_; i++) { mx += x_[i]; my += y_[i]; }

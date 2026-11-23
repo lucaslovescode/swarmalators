@@ -1,0 +1,60 @@
+#version 430
+// One forward-Euler swarmalator step (CLAUDE.md "Model"; reference step()).
+// One invocation per agent i, looping over all j. Ping-pong: read stateIn, write stateOut.
+// State per agent: vec4(x, y, theta, omega).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer StateIn { vec4 stateIn[]; };
+layout(std430, binding = 1) writeonly buffer StateOut { vec4 stateOut[]; };
+
+uniform int uN;
+uniform float uDt;
+uniform float uJ;
+uniform float uK;
+uniform float uF;          // cursor strength
+uniform float uR;          // cursor radius
+uniform vec2 uMouse;       // cursor, world units
+uniform int uCursorOn;     // pointer over canvas && F > 0
+
+const float kSoftening = 1e-4;   // r2 = dx² + dy² + 1e-4
+const float kCursorEps = 1e-3;   // r = |d| + 1e-3
+const float kCursorRange = 2.5;  // if (r < R * 2.5)
+const float kTau = 6.28318530717958647692;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= uN) return;
+
+    vec4 si = stateIn[i];
+    float ci = cos(si.z), sn = sin(si.z);
+    vec2 v = vec2(0.0);
+    float d = 0.0;
+    for (int j = 0; j < uN; j++) {
+        // j == i contributes exactly 0 (dx = dy = 0, sin 0 = 0), so no branch needed.
+        vec4 sj = stateIn[j];
+        vec2 dxy = sj.xy - si.xy;
+        float r2 = dot(dxy, dxy) + kSoftening;
+        float r = sqrt(r2);
+        float cj = cos(sj.z), sj_ = sin(sj.z);
+        float cosD = cj * ci + sj_ * sn;  // cos(θj − θi)
+        float sinD = sj_ * ci - cj * sn;  // sin(θj − θi)
+        float a = (1.0 + uJ * cosD) / r - 1.0 / r2;
+        v += dxy * a;
+        d += sinD / r;
+    }
+
+    float invN = 1.0 / float(uN);
+    vec2 u = v * invN;
+    if (uCursorOn != 0) {
+        vec2 dm = si.xy - uMouse;
+        float r = length(dm) + kCursorEps;
+        if (r < uR * kCursorRange) {
+            float m = uF * exp(-(r * r) / (uR * uR)) / r;
+            u += dm / r * m;
+        }
+    }
+    vec2 x = si.xy + u * uDt;
+    float th = si.z + (si.w + uK * invN * d) * uDt;
+    th = mod(th, kTau);  // keep θ in [0, 2π): float32 drifts if it grows unbounded
+    stateOut[i] = vec4(x, th, si.w);
+}

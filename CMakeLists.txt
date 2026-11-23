@@ -27,8 +27,9 @@ FetchContent_Declare(raygui
 
 FetchContent_MakeAvailable(raylib raygui)
 
-add_executable(swarmalator src/main.cpp src/sim_cpu.cpp src/ui.cpp)
-target_include_directories(swarmalator SYSTEM PRIVATE ${raygui_SOURCE_DIR}/src)
+add_executable(swarmalator src/main.cpp src/sim_cpu.cpp src/sim_gpu.cpp src/ui.cpp)
+# raygui header, and raylib's src/ for external/glad.h (raw GL calls: glMemoryBarrier, queries, draws)
+target_include_directories(swarmalator SYSTEM PRIVATE ${raygui_SOURCE_DIR}/src ${raylib_SOURCE_DIR}/src)
 target_link_libraries(swarmalator PRIVATE raylib)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
