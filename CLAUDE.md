@@ -1,0 +1,119 @@
+# Swarmalator Field (native C++ / raylib / OpenGL 4.3)
+
+A native port of the interactive swarmalator simulation in
+`reference/swarmalator_reference.html`, with the physics moved to GPU compute shaders
+so N can scale from ~1,000 (the browser version) to tens of thousands.
+
+**The reference HTML is the source of truth** for the equations, presets, defaults,
+colors, layout and behavior. When anything here is ambiguous, match the reference.
+
+## Build & run
+
+```bash
+# Linux / WSL (runs through WSLg)
+cmake -B build && cmake --build build -j && ./build/swarmalator
+
+# Native Windows .exe cross-compiled from WSL (uses the real GPU driver, so prefer this for perf testing)
+cmake -B build-win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake && cmake --build build-win -j && ./build-win/swarmalator.exe
+
+# Debug build
+cmake -B build-dbg -DCMAKE_BUILD_TYPE=Debug && cmake --build build-dbg -j
+```
+
+- raylib 5.5 and raygui 4.0 come from CMake FetchContent. raylib is built with
+  `OPENGL_VERSION=4.3`, which turns on `rlLoadComputeShaderProgram`, `rlLoadShaderBuffer`,
+  `rlBindShaderBuffer`, `rlComputeShaderDispatch` and related functions in rlgl.
+  `raylib/examples/others/rlgl_compute_shader.c` (in `build/_deps/raylib-src`) is the canonical usage example.
+- GLSL files live in `shaders/` and are copied next to the executable at build time.
+  **Load them relative to `GetApplicationDirectory()`, not the working directory**, or the
+  `.exe` breaks when launched from elsewhere.
+- `src/main.cpp` is currently only a Phase 0 smoke test. Replace it.
+
+## Model (must match the reference exactly)
+
+State per agent i: position (x, y), phase θ, natural frequency ω ~ σ·N(0,1).
+
+For each pair, with dx = x_j − x_i, dy = y_j − y_i:
+```
+r2   = dx² + dy² + 1e-4
+r    = sqrt(r2)
+a    = (1 + J·cos(θ_j − θ_i)) / r − 1 / r2
+v_i += (dx, dy) · a
+d_i += sin(θ_j − θ_i) / r
+```
+Then (forward Euler, dt = 0.05):
+```
+ẋ_i = v_i / N + cursor_i
+θ_i += (ω_i + K/N · d_i) · dt
+```
+Cursor repulsion, world units, only when the pointer is over the canvas and F > 0:
+```
+d = x_i − mouse; r = |d| + 1e-3
+if r < 2.5·R:  cursor_i = (d/r) · F · exp(−r²/R²) / r
+```
+- Init: x, y ~ U(−1.5, 1.5), θ ~ U(0, 2π). Changing σ re-draws ω without resetting positions.
+  Changing N or picking a preset re-initializes.
+- Steps per frame = max(1, round(5·Speed)). The reference caps compute at 12 ms per frame. Keep
+  an equivalent budget (or adaptive substeps) so the UI stays responsive at large N.
+- Wrap θ into [0, 2π) every step on the GPU: float32 drifts if it grows unbounded.
+- Defaults: J=1, K=0, σ=0, F=1, R=0.35, N=400, Speed=1.
+- Presets (J, K): Static sync (0.1, 1) · Static async (0.1, −1) · Phase wave (1, 0) ·
+  Splintered wave (1, −0.5) · Active wave (1, −0.75) · Clumping (−0.5, 0.2).
+  The active preset button is highlighted when J and K match it.
+
+Diagnostics (HUD, bottom-left, refreshed every 10 frames), φ_i = atan2 about the center of mass:
+`S+ = |⟨e^{i(φ+θ)}⟩|`, `S− = |⟨e^{i(φ−θ)}⟩|`, `sync R = |⟨e^{iθ}⟩|`.
+
+Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1; Static async → S±, R ≈ 0.
+
+## View & look
+
+- Camera follows the center of mass: `cam += (com − cam) · 0.08` per frame.
+- Scale: `min(W, H) / 3.2` px per world unit (W, H = canvas area, excluding the panel).
+- Dot color: HSL(hue = θ mod 2π as degrees, 85%, 62%). Dot radius
+  `clamp(scale·0.028·sqrt(500/N), 2.2, 5)` px. Use a smaller floor at very large N if needed.
+- Cursor: hidden OS cursor, dashed circle of radius R, soft radial glow, small center dot.
+- Trails: instead of clearing, fade the canvas each frame with rgba(11,13,18,0.14). Use a RenderTexture.
+- Palette: bg #0b0d12, panel #12151d, line #232838, fg #e6e8ef, muted #8a90a6, accent #8fb4ff.
+- Layout: canvas on the left, 300 px control panel on the right (raygui), styled with the palette.
+  Groups: States (preset grid) · Coupling (J, K, σ) · Cursor (strength, radius) ·
+  Simulation (N, Speed, Pause/Reset/Trails) · equation/citation footer.
+- Keys: Space pause · R reset · T trails · F11 fullscreen.
+
+## Architecture (target)
+
+- `src/sim_cpu.*`: double-precision CPU reference, a straight port of the JS. Used for
+  validation and for the `--cpu` fallback.
+- `src/sim_gpu.*`: SSBOs + compute shaders. One `vec4` per agent (x, y, θ, ω) in **ping-pong
+  buffers** (read A → write B → swap) so no thread reads a half-updated state.
+  Each invocation handles one agent i and loops over all j. Tile j through `shared` memory
+  (local_size_x = 256) once the naive version is verified.
+- `shaders/step.comp`: the integration step. `shaders/reduce.comp`: COM + order-parameter sums
+  (partial sums per workgroup → tiny SSBO, read back with ≥1 frame lag to avoid stalls).
+- `shaders/points.vert/.frag`: draw directly from the SSBO with `gl_VertexID` (no CPU readback,
+  no vertex buffer). Round sprites via `gl_PointCoord` discard, or instanced quads if point size
+  is capped.
+- `src/ui.*`: raygui panel + HUD. `src/main.cpp`: window, loop, input, camera.
+
+## Phases (finish, verify and commit each before starting the next)
+
+1. **CPU port**: full feature parity with the reference using `sim_cpu` + `DrawCircle`.
+   Done when: presets reproduce the sanity checks above and everything in the panel works.
+2. **GPU step**: `step.comp` with ping-pong SSBOs. Add `--validate`, which runs CPU and GPU
+   from the same initial state for 200 steps and prints the max |Δx|, |Δθ| (expect < 1e-3; float
+   vs double). Still read back positions to draw with the Phase 1 renderer for now.
+3. **GPU render + reductions**: points drawn straight from the SSBO. COM and order parameters
+   come from `reduce.comp`. No per-frame full readback.
+4. **Scale**: shared-memory tiling, N slider up to ≥ 50,000 (log-ish mapping), HUD shows FPS,
+   steps/frame and GPU step time. Adaptive substeps keep ≥ 60 FPS.
+5. **Polish**: trails via RenderTexture, keyboard shortcuts, F11, screenshot key (P),
+   app icon, static Release `.exe` for Windows.
+
+## Conventions
+
+- C++17, no exceptions across the raylib boundary, `float` on the GPU and `double` in the CPU reference.
+- Keep magic numbers from the reference as named constants with a comment pointing to it.
+- After any change to physics or shaders, run `--validate` and check the presets visually.
+- Don't silently change the model. If an optimization alters dynamics (e.g. a cutoff radius),
+  make it an opt-in toggle and say so.
+- Commit at the end of each phase with a message naming the phase.
