@@ -70,7 +70,7 @@ if r < 2.5·R:  cursor_i = (d/r) · F · exp(−r²/R²) / r
   Splintered wave (1, −0.5) · Active wave (1, −0.75) · Clumping (−0.5, 0.2).
   **Deviation from the reference (user decision):** a preset also sets σ = 0 (the states need
   identical oscillators), and its button is highlighted when J, K and σ match it.
-- J and K also have − / + buttons that step by 0.01 (hold to repeat), for stepping through values.
+- J, K and σ also have − / + buttons that step by 0.01 (hold to repeat), for stepping through values.
 
 Diagnostics (HUD, bottom-left, refreshed every 10 frames), φ_i = atan2 about the center of mass:
 `S+ = |⟨e^{i(φ+θ)}⟩|`, `S− = |⟨e^{i(φ−θ)}⟩|`, `sync R = |⟨e^{iθ}⟩|`.
@@ -112,7 +112,8 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
 - Layout: canvas on the left, 300 px control panel on the right (raygui), styled with the palette.
   Groups: States (preset grid) · Coupling (J, K, σ) · Cursor (strength, radius) ·
   Simulation (N, Speed, Pause/Reset/Trails) · equation/citation footer.
-- Keys: Space pause · R reset · T trails · F11 fullscreen.
+- Keys: Space pause · **Backspace reset · G trails** (moved off the reference's R / T, user decision) ·
+  F11 fullscreen · Q/W J+/− · E/R K+/− · T/Y σ+/− (one slider step, repeats while held).
 - **Addition (user request, not in the reference):** zoom about the canvas center via mouse wheel over the
   canvas or +/− keys, 0 resets; 0.1×–10×. It multiplies `scale`, so dot size, cursor radius and the cursor's
   world mapping all follow it. The HUD shows the zoom when it isn't 1×.

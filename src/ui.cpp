@@ -295,6 +295,13 @@ bool LogNSlider(float x, float& y, float w, double& N, int nMax) {
     return changed;
 }
 
+// Slider ranges/steps from the reference <input type=range>, shared by the sliders, their − / +
+// buttons and the keyboard shortcuts.
+struct Range { double mn, mx, step; };
+constexpr Range kRangeJ = {-1, 1, 0.01};
+constexpr Range kRangeK = {-1.5, 1.5, 0.01};
+constexpr Range kRangeS = {0, 2, 0.01};
+
 // History scrub slider: left = oldest snapshot, right = live. Sets act.scrubTo / act.scrubbing.
 void HistorySlider(float x, float& y, float w, const UiState& s, UiActions& act) {
     static bool held = false;  // press started on this slider
@@ -422,6 +429,16 @@ void UiUnload() {
 
 Texture2D UiDiscTexture() { return gDisc; }
 
+bool UiStepParam(model::Params& P, char which, int dir) {
+    double* v = which == 'J' ? &P.J : which == 'K' ? &P.K : which == 'S' ? &P.S : nullptr;
+    const Range r = which == 'J' ? kRangeJ : which == 'K' ? kRangeK : kRangeS;
+    if (!v || dir == 0) return false;
+    const double nv = std::clamp(Quantize(*v + dir * r.step, r.mn, r.step), r.mn, r.mx);
+    if (std::fabs(nv - *v) <= r.step * 0.5) return false;
+    *v = nv;
+    return true;
+}
+
 bool UiPresetActive(const model::Params& P, int i) {
     return std::fabs(model::kPresets[i].J - P.J) < model::kPresetMatchTol &&
            std::fabs(model::kPresets[i].K - P.K) < model::kPresetMatchTol &&
@@ -481,11 +498,12 @@ UiActions UiPanel(Rectangle area, UiState& s) {
 
     // --- Coupling --- (ranges/steps from the reference <input type=range>)
     GroupLabel("COUPLING", x, y);
-    SliderCtrl(x, y, w, "J · phase → space", P.J, -1, 1, 0.01, 2, true);
+    SliderCtrl(x, y, w, "J · phase → space", P.J, kRangeJ.mn, kRangeJ.mx, kRangeJ.step, 2, true);
     y += kGroupGap;
-    SliderCtrl(x, y, w, "K · phase sync", P.K, -1.5, 1.5, 0.01, 2, true);
+    SliderCtrl(x, y, w, "K · phase sync", P.K, kRangeK.mn, kRangeK.mx, kRangeK.step, 2, true);
     y += kGroupGap;
-    if (SliderCtrl(x, y, w, "Frequency spread σ", P.S, 0, 2, 0.01, 2)) act.refreq = true;
+    if (SliderCtrl(x, y, w, "Frequency spread σ", P.S, kRangeS.mn, kRangeS.mx, kRangeS.step, 2, true))
+        act.refreq = true;
     y += kSectionGap;
 
     // --- Cursor ---
@@ -513,8 +531,9 @@ UiActions UiPanel(Rectangle area, UiState& s) {
         y += kBtnH + kGroupGap;
     }
     {
-        std::vector<Piece> keys = {{"Space pause · R reset · T trails · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom · "
-                                   "Hold ← rewind, → forward (Shift ×4)", &F.mono11, pal::muted}};
+        std::vector<Piece> keys = {{"Space pause · Backspace reset · G trails · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom · "
+                                   "Hold ← rewind, → forward (Shift ×4) · Q/W J+/− · E/R K+/− · T/Y σ+/−",
+                                   &F.mono11, pal::muted}};
         const float lh = 17.6f;  // 11px × 1.6
         y += DrawWrapped(keys, x, y, w, lh, true) * lh;
     }

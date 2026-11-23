@@ -521,8 +521,18 @@ int main(int argc, char** argv) {
 
         // --- keyboard ---
         if (IsKeyPressed(KEY_SPACE)) ui.paused = !ui.paused;
-        if (IsKeyPressed(KEY_R)) init();
-        if (IsKeyPressed(KEY_T)) ui.trails = !ui.trails;
+        // Reset / trails moved off R / T (the reference's keys) to make room for the K and σ keys
+        if (IsKeyPressed(KEY_BACKSPACE)) init();
+        if (IsKeyPressed(KEY_G)) ui.trails = !ui.trails;
+        // Parameter stepping, one slider step per press, repeating while held:
+        // Q/W J+/−, E/R K+/−, T/Y σ+/−
+        bool keySigma = false;
+        {
+            auto pressed = [](int key) { return IsKeyPressed(key) || IsKeyPressedRepeat(key); };
+            UiStepParam(ui.P, 'J', (pressed(KEY_Q) ? 1 : 0) - (pressed(KEY_W) ? 1 : 0));
+            UiStepParam(ui.P, 'K', (pressed(KEY_E) ? 1 : 0) - (pressed(KEY_R) ? 1 : 0));
+            keySigma = UiStepParam(ui.P, 'S', (pressed(KEY_T) ? 1 : 0) - (pressed(KEY_Y) ? 1 : 0));
+        }
         if (IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();
         if (IsKeyPressed(KEY_ESCAPE) && IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE)) ToggleBorderlessWindowed();
 
@@ -672,14 +682,14 @@ int main(int argc, char** argv) {
         if (act.toggleTrails) ui.trails = !ui.trails;
         if (act.reinit || act.reset) {
             init();
-        } else if (act.refreq) {
+        } else if (act.refreq || keySigma) {
             sim.setFreqs(ui.P.S);  // draws new ω (and, in CPU mode, applies it)
             if (useGpu) gpu.SetOmega(sim.omega());
             // Snapshots carry ω, so restoring across a σ change would bring the old ω back: restart.
             resetHistory();
         }
         scrubbing = act.scrubbing;
-        if (act.scrubTo >= 0 && !(act.reinit || act.reset || act.refreq)) {
+        if (act.scrubTo >= 0 && !(act.reinit || act.reset || act.refreq || keySigma)) {
             const int pos = std::clamp(act.scrubTo, 0, std::max(0, hist.Count() - 1));
             if (pos != histPos) { histPos = pos; loadSnapshot(histPos); }
         }

@@ -48,4 +48,7 @@ void UiUnload();
 UiActions UiPanel(Rectangle area, UiState& s);
 void UiHud(Rectangle canvas, const HudValues& h);
 Texture2D UiDiscTexture();  // shared anti-aliased disc sprite (owned by the UI)
+// Step J ('J'), K ('K') or σ ('S') by one slider step (dir = ±1), same as its − / + buttons.
+// Returns true if the value changed.
+bool UiStepParam(model::Params& P, char which, int dir);
 bool UiPresetActive(const model::Params& P, int i);
