@@ -102,6 +102,15 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   would silently restore the old ω).
 - `--validate` checks restore and re-run are bit-identical, including the last slot at N = 50,000.
 
+## Saved parameters (addition, user request, not in the reference)
+
+- SAVED group under States: a name box + Save (or Enter); each saved set is a button that loads it
+  (sets J, K, σ, F, R, N, Speed and re-initializes, like a preset) and is highlighted when J, K, σ and N
+  match. × deletes after a second click. Saving under an existing name overwrites it; an empty name
+  becomes "J … K … σ …". Shortcuts are off while the name box has focus (Esc / Enter leave it).
+- Stored in `saved_params.txt` next to the executable (`src/saved.*`): one set per line,
+  `name<TAB>J K σ F R N speed`; written to a temp file first, then renamed.
+
 ## View & look
 
 - Camera follows the center of mass: `cam += (com − cam) · 0.08` per frame.
@@ -112,6 +121,10 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
 - Trails: instead of clearing, fade the canvas each frame with rgba(11,13,18,0.14). Use a RenderTexture.
 - Palette: bg #0b0d12, panel #12151d, line #232838, fg #e6e8ef, muted #8a90a6, accent #8fb4ff.
 - Layout: canvas on the left, 300 px control panel on the right (raygui), styled with the palette.
+  **UI scale:** all panel/HUD sizes and font sizes are the reference's CSS px × the monitor's DPI scale
+  (`GetWindowScaleDPI`, e.g. 1.25 at 125%), as a browser would render the reference; `--ui-scale S`
+  overrides it. Fonts are re-rasterized at the scaled size (crisp). The default window size grows by the
+  same factor (max 90% of the monitor). Dots and the canvas are not scaled.
   Groups: States (preset grid) · Coupling (J, K, σ) · Cursor (strength, radius) ·
   Simulation (N, Speed, Pause/Reset/Trails) · equation/citation footer.
 - Keys: Space pause · **Backspace reset · G trails** (moved off the reference's R / T, user decision) ·

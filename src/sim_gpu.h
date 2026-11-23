@@ -19,7 +19,8 @@ struct GpuStats {
 class SimGPU {
 public:
     SimGPU() = default;
-    ~SimGPU();
+    ~SimGPU();  // calls Unload(); call it yourself before CloseWindow() (GL needs the context)
+    void Unload();
     SimGPU(const SimGPU&) = delete;
     SimGPU& operator=(const SimGPU&) = delete;
 

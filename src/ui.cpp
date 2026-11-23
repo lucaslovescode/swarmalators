@@ -38,6 +38,10 @@ struct Fonts {
     bool loaded = false;
 } F;
 
+// UI scale: CSS px from the reference × the monitor's DPI scale (as a browser would apply it).
+float gS = 1.0f;
+inline float Px(float cssPx) { return cssPx * gS; }
+
 Texture2D gDisc = {};
 
 // Anti-aliased white disc sprite. The canvas RenderTexture has no MSAA (and DrawCircle shows
@@ -63,7 +67,7 @@ Texture2D MakeDiscTexture() {
 
 const char* kAllText =
     " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz"
-    "{|}~ θσΣΔωφ·→←−±≈ẋ×–";
+    "{|}~ θσΣΔωφ·→←−±≈ẋ×–…“”";
 
 Font LoadUiFont(const char* file, int size) {
     const EmbeddedFile* ef = FindEmbedded(TextFormat("assets/fonts/%s", file));
@@ -73,7 +77,7 @@ Font LoadUiFont(const char* file, int size) {
     }
     int count = 0;
     int* cps = LoadCodepoints(kAllText, &count);
-    Font f = LoadFontFromMemory(".ttf", ef->data, (int)ef->size, size, cps, count);
+    Font f = LoadFontFromMemory(".ttf", ef->data, (int)ef->size, (int)std::lround(Px((float)size)), cps, count);
     UnloadCodepoints(cps);
     SetTextureFilter(f.texture, TEXTURE_FILTER_BILINEAR);
     return f;
@@ -109,11 +113,11 @@ void DrawPiece(const Piece& p, float x, float y) {
     Text(*p.font, p.text.c_str(), x, y + p.dy, p.color);
     const float cx = std::round(x + PieceW(p) * 0.5f) + 0.5f;
     if (p.mark == kHat) {
-        const float top = y - 0.5f;
-        DrawLineEx({cx - 2.5f, top + 2.5f}, {cx, top}, 1.0f, p.color);
-        DrawLineEx({cx, top}, {cx + 2.5f, top + 2.5f}, 1.0f, p.color);
+        const float top = y - Px(0.5f);
+        DrawLineEx({cx - Px(2.5f), top + Px(2.5f)}, {cx, top}, Px(1.0f), p.color);
+        DrawLineEx({cx, top}, {cx + Px(2.5f), top + Px(2.5f)}, Px(1.0f), p.color);
     } else if (p.mark == kDot) {
-        DrawCircleV({cx, y - 0.5f}, 1.1f, p.color);
+        DrawCircleV({cx, y - Px(0.5f)}, Px(1.1f), p.color);
     }
 }
 
@@ -167,7 +171,7 @@ void ApplyStyle() {
     GuiSetStyle(DEFAULT, LINE_COLOR, ColorInt(pal::line));
 
     GuiSetStyle(BUTTON, BORDER_WIDTH, 1);
-    GuiSetStyle(BUTTON, TEXT_PADDING, 8);
+    GuiSetStyle(BUTTON, TEXT_PADDING, (int)std::lround(Px(8)));
     GuiSetStyle(BUTTON, BORDER_COLOR_NORMAL, ColorInt(pal::line));
     GuiSetStyle(BUTTON, BASE_COLOR_NORMAL, ColorInt(pal::panel));
     GuiSetStyle(BUTTON, TEXT_COLOR_NORMAL, ColorInt(pal::fg));
@@ -186,10 +190,20 @@ void ApplyStyle() {
                      BORDER_COLOR_FOCUSED, BASE_COLOR_FOCUSED, TEXT_COLOR_FOCUSED,
                      BORDER_COLOR_PRESSED, BASE_COLOR_PRESSED, TEXT_COLOR_PRESSED})
         GuiSetStyle(SLIDER, prop, clear);
+
+    // Text box (saved-parameter name), styled like the buttons; editing shows the accent border.
+    GuiSetStyle(TEXTBOX, BORDER_WIDTH, 1);
+    GuiSetStyle(TEXTBOX, TEXT_PADDING, (int)std::lround(Px(8)));
+    GuiSetStyle(TEXTBOX, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT);
+    for (int st = 0; st < 3; st++) {  // NORMAL, FOCUSED, PRESSED (= editing)
+        GuiSetStyle(TEXTBOX, BORDER_COLOR_NORMAL + st * 3, ColorInt(st == 0 ? pal::line : pal::accent));
+        GuiSetStyle(TEXTBOX, BASE_COLOR_NORMAL + st * 3, ColorInt(pal::bg));
+        GuiSetStyle(TEXTBOX, TEXT_COLOR_NORMAL + st * 3, ColorInt(pal::fg));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Layout (CSS px from the reference stylesheet)
+// Layout (CSS px from the reference stylesheet; always used through Px() to apply the UI scale)
 // ---------------------------------------------------------------------------------------------
 constexpr float kPad = 20;          // aside padding
 constexpr float kSectionGap = 18;   // aside gap
@@ -206,6 +220,25 @@ constexpr float kStepBtnGap = 3;
 constexpr float kStepGap = 8;       // between the + button and the value text
 constexpr double kRepeatDelay = 0.4;     // s before a held − / + starts repeating
 constexpr double kRepeatInterval = 0.06; // s between repeats while held
+
+// Saved parameters: name being typed, and a delete that waits for a second click on ×.
+char gName[kSavedNameMax + 1] = "";
+bool gNameEdit = false;
+int gArmedDelete = -1;
+Rectangle gArmedRect = {0, 0, 0, 0};
+
+// Shorten to fit maxW px, ending in "…" (cuts on UTF-8 boundaries).
+std::string Elide(const Font& f, const std::string& s, float maxW) {
+    if (TextW(f, s.c_str()) <= maxW) return s;
+    std::string t = s;
+    while (!t.empty()) {
+        while (!t.empty() && ((unsigned char)t.back() & 0xC0) == 0x80) t.pop_back();
+        if (!t.empty()) t.pop_back();
+        const std::string c = t + "…";
+        if (TextW(f, c.c_str()) <= maxW) return c;
+    }
+    return "…";
+}
 
 float gScroll = 0;         // panel scroll offset (aside { overflow-y: auto })
 float gContentH = 0;       // measured content height from last frame
@@ -268,16 +301,16 @@ int NiceN(double n, int nMax) {
 }
 
 bool LogNSlider(float x, float& y, float w, double& N, int nMax) {
-    Text(F.body13, "Swarmalators N", x, y + 1, pal::fg);
+    Text(F.body13, "Swarmalators N", x, y + Px(1), pal::fg);
     const char* out = WithCommas((int)N);
-    Text(F.mono12, out, x + w - TextW(F.mono12, out), y + 2, pal::accent);
-    y += kCtrlLabelH + kCtrlGap;
+    Text(F.mono12, out, x + w - TextW(F.mono12, out), y + Px(2), pal::accent);
+    y += Px(kCtrlLabelH) + Px(kCtrlGap);
 
     const double span = std::log((double)nMax / model::kNMin);
     const double t = std::log(N / model::kNMin) / span;
-    const Rectangle r = {x, y, w, kSliderH};
+    const Rectangle r = {x, y, w, Px(kSliderH)};
     float ft = (float)t;
-    GuiSliderPro(r, nullptr, nullptr, &ft, 0.f, 1.f, (int)(2 * kThumbR));
+    GuiSliderPro(r, nullptr, nullptr, &ft, 0.f, 1.f, (int)(2 * Px(kThumbR)));
     bool changed = false;
     if (ft != (float)t) {
         const int nv = NiceN(model::kNMin * std::exp(ft * span), nMax);
@@ -285,15 +318,15 @@ bool LogNSlider(float x, float& y, float w, double& N, int nMax) {
         if (changed) N = nv;
     }
     const float f = (float)(std::log(N / model::kNMin) / span);
-    const float tx0 = x + kThumbR, tx1 = x + w - kThumbR, cy = y + kSliderH / 2;
+    const float tx0 = x + Px(kThumbR), tx1 = x + w - Px(kThumbR), cy = y + Px(kSliderH) / 2;
     const float tx = tx0 + std::clamp(f, 0.f, 1.f) * (tx1 - tx0);
     const bool hover = CheckCollisionPointRec(GetMousePosition(), r);
-    DrawRectangleRounded({x, cy - kTrackH / 2, w, kTrackH}, 1.0f, 6, pal::line);
-    DrawRectangleRounded({x, cy - kTrackH / 2, tx - x, kTrackH}, 1.0f, 6, pal::accent);
-    const float tr = kThumbR + (hover ? 1.0f : 0.0f);
+    DrawRectangleRounded({x, cy - Px(kTrackH) / 2, w, Px(kTrackH)}, 1.0f, 6, pal::line);
+    DrawRectangleRounded({x, cy - Px(kTrackH) / 2, tx - x, Px(kTrackH)}, 1.0f, 6, pal::accent);
+    const float tr = Px(kThumbR) + (hover ? 1.0f : 0.0f);
     DrawTexturePro(gDisc, {0, 0, (float)gDisc.width, (float)gDisc.height}, {tx - tr, cy - tr, 2 * tr, 2 * tr},
                    {0, 0}, 0, pal::accent);
-    y += kSliderH;
+    y += Px(kSliderH);
     return changed;
 }
 
@@ -307,46 +340,46 @@ constexpr Range kRangeS = {0, 2, 0.01};
 // History scrub slider: left = oldest snapshot, right = live. Sets act.scrubTo / act.scrubbing.
 void HistorySlider(float x, float& y, float w, const UiState& s, UiActions& act) {
     static bool held = false;  // press started on this slider
-    Text(F.body13, "History", x, y + 1, pal::fg);
+    Text(F.body13, "History", x, y + Px(1), pal::fg);
     const char* out = s.histPos == 0 ? "live" : TextFormat("−%.1f t", s.histBack);
-    Text(F.mono12, out, x + w - TextW(F.mono12, out), y + 2, s.histPos == 0 ? pal::muted : pal::accent);
-    y += kCtrlLabelH + kCtrlGap;
+    Text(F.mono12, out, x + w - TextW(F.mono12, out), y + Px(2), s.histPos == 0 ? pal::muted : pal::accent);
+    y += Px(kCtrlLabelH) + Px(kCtrlGap);
 
-    const Rectangle r = {x, y, w, kSliderH};
+    const Rectangle r = {x, y, w, Px(kSliderH)};
     const int span = std::max(1, s.histCount - 1);
     const float t = 1.f - (float)s.histPos / span;
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(GetMousePosition(), r)) held = true;
     if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) held = false;
     float ft = t;
     if (s.histCount > 1) {
-        GuiSliderPro(r, nullptr, nullptr, &ft, 0.f, 1.f, (int)(2 * kThumbR));
+        GuiSliderPro(r, nullptr, nullptr, &ft, 0.f, 1.f, (int)(2 * Px(kThumbR)));
         if (ft != t) act.scrubTo = (int)std::lround((1.f - ft) * span);
         act.scrubbing = held;
     }
-    const float tx0 = x + kThumbR, tx1 = x + w - kThumbR, cy = y + kSliderH / 2;
+    const float tx0 = x + Px(kThumbR), tx1 = x + w - Px(kThumbR), cy = y + Px(kSliderH) / 2;
     const float tx = tx0 + t * (tx1 - tx0);
     const bool hover = s.histCount > 1 && CheckCollisionPointRec(GetMousePosition(), r);
-    DrawRectangleRounded({x, cy - kTrackH / 2, w, kTrackH}, 1.0f, 6, pal::line);
-    DrawRectangleRounded({x, cy - kTrackH / 2, tx - x, kTrackH}, 1.0f, 6, s.histCount > 1 ? pal::accent : pal::line);
-    const float tr = kThumbR + (hover ? 1.0f : 0.0f);
+    DrawRectangleRounded({x, cy - Px(kTrackH) / 2, w, Px(kTrackH)}, 1.0f, 6, pal::line);
+    DrawRectangleRounded({x, cy - Px(kTrackH) / 2, tx - x, Px(kTrackH)}, 1.0f, 6, s.histCount > 1 ? pal::accent : pal::line);
+    const float tr = Px(kThumbR) + (hover ? 1.0f : 0.0f);
     DrawTexturePro(gDisc, {0, 0, (float)gDisc.width, (float)gDisc.height}, {tx - tr, cy - tr, 2 * tr, 2 * tr},
                    {0, 0}, 0, s.histCount > 1 ? pal::accent : pal::muted);
-    y += kSliderH;
+    y += Px(kSliderH);
 }
 
 // .ctrl: label + value on one row, slider underneath. With `stepper`, − / + buttons next to the
 // value nudge it by one `step`. Returns true when the value changed.
 bool SliderCtrl(float x, float& y, float w, const char* label, double& v, double mn, double mx,
                 double step, int decimals, bool stepper = false) {
-    Text(F.body13, label, x, y + 1, pal::fg);
+    Text(F.body13, label, x, y + Px(1), pal::fg);
     const char* out = TextFormat("%.*f", decimals, v);
-    Text(F.mono12, out, x + w - TextW(F.mono12, out), y + 2, pal::accent);
+    Text(F.mono12, out, x + w - TextW(F.mono12, out), y + Px(2), pal::accent);
     bool stepped = false;
     if (stepper) {
         // Fixed slot for the value text so the buttons don't shift as its width changes
         const float valW = TextW(F.mono12, TextFormat("-%.*f", decimals, 0.0));
-        const Rectangle plus = {x + w - valW - kStepGap - kStepBtnW, y, kStepBtnW, kCtrlLabelH};
-        const Rectangle minus = {plus.x - kStepBtnGap - kStepBtnW, y, kStepBtnW, kCtrlLabelH};
+        const Rectangle plus = {x + w - valW - Px(kStepGap) - Px(kStepBtnW), y, Px(kStepBtnW), Px(kCtrlLabelH)};
+        const Rectangle minus = {plus.x - Px(kStepBtnGap) - Px(kStepBtnW), y, Px(kStepBtnW), Px(kCtrlLabelH)};
         int dir = 0;
         if (RepeatButton(minus, "−")) dir = -1;
         if (RepeatButton(plus, "+")) dir = +1;
@@ -356,11 +389,11 @@ bool SliderCtrl(float x, float& y, float w, const char* label, double& v, double
             if (stepped) v = nv;
         }
     }
-    y += kCtrlLabelH + kCtrlGap;
+    y += Px(kCtrlLabelH) + Px(kCtrlGap);
 
-    const Rectangle r = {x, y, w, kSliderH};
+    const Rectangle r = {x, y, w, Px(kSliderH)};
     float fv = (float)v;
-    GuiSliderPro(r, nullptr, nullptr, &fv, (float)mn, (float)mx, (int)(2 * kThumbR));
+    GuiSliderPro(r, nullptr, nullptr, &fv, (float)mn, (float)mx, (int)(2 * Px(kThumbR)));
     double nv = Quantize(fv, mn, step);
     if (nv < mn) nv = mn;
     if (nv > mx) nv = mx;
@@ -371,15 +404,15 @@ bool SliderCtrl(float x, float& y, float w, const char* label, double& v, double
 
     // Draw like a range input with accent-color: track, filled part, round thumb.
     const float f = (float)((v - mn) / (mx - mn));
-    const float tx0 = x + kThumbR, tx1 = x + w - kThumbR, cy = y + kSliderH / 2;
+    const float tx0 = x + Px(kThumbR), tx1 = x + w - Px(kThumbR), cy = y + Px(kSliderH) / 2;
     const float tx = tx0 + f * (tx1 - tx0);
     const bool hover = CheckCollisionPointRec(GetMousePosition(), r);
-    DrawRectangleRounded({x, cy - kTrackH / 2, w, kTrackH}, 1.0f, 6, pal::line);
-    DrawRectangleRounded({x, cy - kTrackH / 2, tx - x, kTrackH}, 1.0f, 6, pal::accent);
-    const float tr = kThumbR + (hover ? 1.0f : 0.0f);
+    DrawRectangleRounded({x, cy - Px(kTrackH) / 2, w, Px(kTrackH)}, 1.0f, 6, pal::line);
+    DrawRectangleRounded({x, cy - Px(kTrackH) / 2, tx - x, Px(kTrackH)}, 1.0f, 6, pal::accent);
+    const float tr = Px(kThumbR) + (hover ? 1.0f : 0.0f);
     DrawTexturePro(gDisc, {0, 0, (float)gDisc.width, (float)gDisc.height}, {tx - tr, cy - tr, 2 * tr, 2 * tr},
                    {0, 0}, 0, pal::accent);
-    y += kSliderH;
+    y += Px(kSliderH);
     return changed;
 }
 
@@ -399,17 +432,79 @@ bool Button(Rectangle r, const char* text, bool on, int align) {
     return clicked;
 }
 
+// SAVED group: name box + Save, then one row per saved set (click to load, × twice to delete).
+void SavedGroup(float x, float& y, float w, UiState& s, UiActions& act) {
+    model::Params& P = s.P;
+    const float saveW = Px(64);
+    const Rectangle box = {x, y, w - saveW - Px(kBtnGap), Px(kBtnH)};
+    const bool wasEditing = gNameEdit;
+    if (GuiTextBox(box, gName, kSavedNameMax + 1, gNameEdit)) gNameEdit = !gNameEdit;
+    if (gNameEdit && IsKeyPressed(KEY_ESCAPE)) gNameEdit = false;  // Esc leaves the box
+    const bool enter = wasEditing && !gNameEdit && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER));
+    if (!gNameEdit && gName[0] == 0)
+        Text(F.body12, "Name (optional)", box.x + Px(8) + 1, box.y + (box.height - F.body12.baseSize) / 2, pal::muted);
+    if (Button({x + w - saveW, y, saveW, Px(kBtnH)}, "Save", false, TEXT_ALIGN_CENTER) || enter) {
+        std::string name = gName;
+        for (char& c : name) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+        name.erase(0, name.find_first_not_of(' '));
+        name.erase(name.find_last_not_of(' ') + 1);
+        if (name.empty())
+            name = TextFormat("J %.2f  K %.2f  σ %.2f%s", P.J, P.K, P.S,
+                              (int)P.N != 400 ? TextFormat("  N %d", (int)P.N) : "");
+        bool replaced = false;
+        for (auto& e : s.saved)
+            if (e.name == name) { e.P = P; replaced = true; }
+        if (!replaced) s.saved.push_back({name, P});
+        act.savedChanged = true;
+        act.savedMsg = std::string(replaced ? "Updated “" : "Saved “") + name + "”";
+        gName[0] = 0;
+        gNameEdit = false;
+    }
+    y += Px(kBtnH);
+
+    if (gArmedDelete >= 0 && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+        !CheckCollisionPointRec(GetMousePosition(), gArmedRect))
+        gArmedDelete = -1;  // clicked anywhere else: cancel the delete
+    int erase = -1;
+    for (int i = 0; i < (int)s.saved.size(); i++) {
+        const SavedParams& e = s.saved[i];
+        y += Px(kBtnGap);
+        const bool armed = gArmedDelete == i;
+        const Rectangle del = {x + w - Px(kBtnH), y, Px(kBtnH), Px(kBtnH)};
+        const Rectangle r = {x, y, w - del.width - Px(kBtnGap), Px(kBtnH)};
+        const float textW = r.width - 2 * Px(8) - 2;
+        const std::string label = armed ? Elide(F.body12, "Click × again to delete", textW) : Elide(F.body12, e.name, textW);
+        if (Button(r, label.c_str(), !armed && UiSavedActive(P, e), TEXT_ALIGN_LEFT) && !armed) {
+            P = e.P;
+            P.N = std::clamp(std::round(P.N), (double)model::kNMin, (double)s.nMax);  // --cpu caps N at 1000
+            act.reinit = true;  // like a preset: fresh positions/phases with these parameters
+        }
+        if (Button(del, "×", armed, TEXT_ALIGN_CENTER)) {
+            if (armed) erase = i;
+            else { gArmedDelete = i; gArmedRect = del; }
+        }
+        y += Px(kBtnH);
+    }
+    if (erase >= 0) {
+        act.savedMsg = "Deleted “" + s.saved[erase].name + "”";
+        s.saved.erase(s.saved.begin() + erase);
+        act.savedChanged = true;
+        gArmedDelete = -1;
+    }
+}
+
 void GroupLabel(const char* s, float x, float& y) {
     // .label: 500 11px mono, uppercase, letter-spacing 0.08em
-    Text(F.mono11, s, x, y, pal::muted, 11 * 0.08f);
-    y += 13 + kGroupGap;
+    Text(F.mono11, s, x, y, pal::muted, F.mono11.baseSize * 0.08f);
+    y += Px(13) + Px(kGroupGap);
 }
 
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
 
-void UiInit() {
+namespace {
+void LoadFonts() {
     F.title = LoadUiFont("DejaVuSans-Bold.ttf", 22);
     F.body13 = LoadUiFont("DejaVuSans.ttf", 13);
     F.body12 = LoadUiFont("DejaVuSans.ttf", 12);
@@ -417,14 +512,36 @@ void UiInit() {
     F.mono11 = LoadUiFont("DejaVuSansMono.ttf", 11);
     F.mono10 = LoadUiFont("DejaVuSansMono.ttf", 10);
     F.loaded = true;
+}
+
+void UnloadFonts() {
+    if (!F.loaded) return;
+    for (Font* f : {&F.title, &F.body13, &F.body12, &F.mono12, &F.mono11, &F.mono10}) UnloadUiFont(*f);
+    F.loaded = false;
+}
+}  // namespace
+
+void UiInit(float scale) {
+    gS = scale;
+    LoadFonts();
     gDisc = MakeDiscTexture();
     ApplyStyle();
 }
 
+void UiSetScale(float scale) {
+    if (std::fabs(scale - gS) < 1e-3f) return;
+    gS = scale;
+    UnloadFonts();
+    LoadFonts();  // re-rasterized at the new pixel size, so text stays crisp
+    ApplyStyle();
+}
+
+float UiScale() { return gS; }
+
+int UiPanelWidth() { return (int)std::lround(Px((float)model::kPanelWidth)); }
+
 void UiUnload() {
-    if (!F.loaded) return;
-    for (Font* f : {&F.title, &F.body13, &F.body12, &F.mono12, &F.mono11, &F.mono10}) UnloadUiFont(*f);
-    F.loaded = false;
+    UnloadFonts();
     UnloadTexture(gDisc);
     gDisc = {};
 }
@@ -447,6 +564,14 @@ bool UiPresetActive(const model::Params& P, int i) {
            std::fabs(model::kPresetSigma - P.S) < model::kPresetMatchTol;
 }
 
+bool UiSavedActive(const model::Params& P, const SavedParams& e) {
+    const double tol = model::kPresetMatchTol;
+    return std::fabs(e.P.J - P.J) < tol && std::fabs(e.P.K - P.K) < tol && std::fabs(e.P.S - P.S) < tol &&
+           std::fabs(e.P.N - P.N) < 0.5;
+}
+
+bool UiTextEditing() { return gNameEdit; }
+
 UiActions UiPanel(Rectangle area, UiState& s) {
     UiActions act;
     model::Params& P = s.P;
@@ -458,34 +583,34 @@ UiActions UiPanel(Rectangle area, UiState& s) {
     const Vector2 mp = GetMousePosition();
     const float maxScroll = std::fmax(0.f, gContentH - area.height);
     if (CheckCollisionPointRec(mp, area) && !IsMouseButtonDown(MOUSE_BUTTON_LEFT))
-        gScroll -= GetMouseWheelMove() * 40.f;
+        gScroll -= GetMouseWheelMove() * Px(40.f);
     gScroll = std::fmin(std::fmax(gScroll, 0.f), maxScroll);
 
     BeginScissorMode((int)area.x + 1, (int)area.y, (int)area.width - 1, (int)area.height);
 
-    const float x = area.x + 1 + kPad;
-    const float w = area.width - 1 - 2 * kPad;
-    const float yStart = area.y + kPad - gScroll;
+    const float x = area.x + 1 + Px(kPad);
+    const float w = area.width - 1 - 2 * Px(kPad);
+    const float yStart = area.y + Px(kPad) - gScroll;
     float y = yStart;
 
     // --- header ---
     Text(F.title, "Swarmalator Field", x, y, pal::fg);
-    y += 24 + 6;
+    y += Px(24 + 6);
     {
         std::vector<Piece> lede = {{"Each dot swarms in space and oscillates in phase (its color). "
                                     "Move your cursor through the swarm to push every dot away.",
                                     &F.body13, pal::muted}};
-        const float lh = 19.5f;
+        const float lh = Px(19.5f);
         y += DrawWrapped(lede, x, y, w, lh, true) * lh;
     }
-    y += kSectionGap;
+    y += Px(kSectionGap);
 
     // --- States ---
     GroupLabel("STATES", x, y);
     {
-        const float bw = (w - kBtnGap) / 2;
+        const float bw = (w - Px(kBtnGap)) / 2;
         for (int i = 0; i < model::kNumPresets; i++) {
-            const Rectangle r = {x + (i % 2) * (bw + kBtnGap), y + (i / 2) * (kBtnH + kBtnGap), bw, kBtnH};
+            const Rectangle r = {x + (i % 2) * (bw + Px(kBtnGap)), y + (i / 2) * (kBtnH + Px(kBtnGap)), bw, Px(kBtnH)};
             if (Button(r, model::kPresets[i].name, UiPresetActive(P, i), TEXT_ALIGN_LEFT)) {
                 P.J = model::kPresets[i].J;
                 P.K = model::kPresets[i].K;
@@ -494,52 +619,57 @@ UiActions UiPanel(Rectangle area, UiState& s) {
             }
         }
         const int rows = (model::kNumPresets + 1) / 2;
-        y += rows * kBtnH + (rows - 1) * kBtnGap;
+        y += rows * Px(kBtnH) + (rows - 1) * Px(kBtnGap);
     }
-    y += kSectionGap;
+    y += Px(kSectionGap);
+
+    // --- Saved parameter sets (addition, user request) ---
+    GroupLabel("SAVED", x, y);
+    SavedGroup(x, y, w, s, act);
+    y += Px(kSectionGap);
 
     // --- Coupling --- (ranges/steps from the reference <input type=range>)
     GroupLabel("COUPLING", x, y);
     SliderCtrl(x, y, w, "J · phase → space", P.J, kRangeJ.mn, kRangeJ.mx, kRangeJ.step, 2, true);
-    y += kGroupGap;
+    y += Px(kGroupGap);
     SliderCtrl(x, y, w, "K · phase sync", P.K, kRangeK.mn, kRangeK.mx, kRangeK.step, 2, true);
-    y += kGroupGap;
+    y += Px(kGroupGap);
     if (SliderCtrl(x, y, w, "Frequency spread σ", P.S, kRangeS.mn, kRangeS.mx, kRangeS.step, 2, true))
         act.refreq = true;
-    y += kSectionGap;
+    y += Px(kSectionGap);
 
     // --- Cursor ---
     GroupLabel("CURSOR", x, y);
     SliderCtrl(x, y, w, "Repulsion strength", P.F, 0, 3, 0.05, 2);
-    y += kGroupGap;
+    y += Px(kGroupGap);
     SliderCtrl(x, y, w, "Radius", P.R, 0.1, 1.2, 0.01, 2);
-    y += kSectionGap;
+    y += Px(kSectionGap);
 
     // --- Simulation ---
     GroupLabel("SIMULATION", x, y);
     if (LogNSlider(x, y, w, P.N, s.nMax)) act.reinit = true;
-    y += kGroupGap;
+    y += Px(kGroupGap);
     SliderCtrl(x, y, w, "Speed", P.V, 0.2, 3, 0.1, 1);
-    y += kGroupGap;
+    y += Px(kGroupGap);
     HistorySlider(x, y, w, s, act);
-    y += kGroupGap;
+    y += Px(kGroupGap);
     {
-        const float bw = (w - 2 * kBtnGap) / 3;
-        if (Button({x, y, bw, kBtnH}, s.paused ? "Play" : "Pause", s.paused, TEXT_ALIGN_CENTER))
+        const float bw = (w - 2 * Px(kBtnGap)) / 3;
+        if (Button({x, y, bw, Px(kBtnH)}, s.paused ? "Play" : "Pause", s.paused, TEXT_ALIGN_CENTER))
             act.togglePause = true;
-        if (Button({x + bw + kBtnGap, y, bw, kBtnH}, "Reset", false, TEXT_ALIGN_CENTER)) act.reset = true;
-        if (Button({x + 2 * (bw + kBtnGap), y, bw, kBtnH}, "Trails", s.trails, TEXT_ALIGN_CENTER))
+        if (Button({x + bw + Px(kBtnGap), y, bw, Px(kBtnH)}, "Reset", false, TEXT_ALIGN_CENTER)) act.reset = true;
+        if (Button({x + 2 * (bw + Px(kBtnGap)), y, bw, Px(kBtnH)}, "Trails", s.trails, TEXT_ALIGN_CENTER))
             act.toggleTrails = true;
-        y += kBtnH + kGroupGap;
+        y += Px(kBtnH) + Px(kGroupGap);
     }
     {
         std::vector<Piece> keys = {{"Space pause · Backspace reset · G trails · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom · "
                                    "Hold ← rewind, → forward (Shift ×4) · Q/W J+/− · E/R K+/− · T/Y σ+/− · P screenshot",
                                    &F.mono11, pal::muted}};
-        const float lh = 17.6f;  // 11px × 1.6
+        const float lh = Px(17.6f);  // 11px × 1.6
         y += DrawWrapped(keys, x, y, w, lh, true) * lh;
     }
-    y += kSectionGap;
+    y += Px(kSectionGap);
 
     // --- equation / citation footer (.eq) ---
     DrawLineEx({x, y + 0.5f}, {x + w, y + 0.5f}, 1, pal::line);
@@ -548,8 +678,8 @@ UiActions UiPanel(Rectangle area, UiState& s) {
         const Font* m = &F.mono12;
         const Font* sb = &F.mono10;
         const Color mu = pal::muted, hi = pal::fg;
-        const float sub = 4;  // <sub> baseline drop
-        const float lh = 20.4f;  // 12px × 1.7
+        const float sub = Px(4);  // <sub> baseline drop
+        const float lh = Px(20.4f);  // 12px × 1.7
         const std::vector<std::vector<Piece>> lines = {
             {{"ẋ", m, mu}, {"i", sb, mu, sub}, {" = ", m, mu}, {"1/N Σ", m, hi}, {" ", m, mu},
              {"x", m, mu, 0, kHat}, {"ij", sb, mu, sub}, {"(1 + ", m, mu}, {"J", m, hi},
@@ -561,7 +691,7 @@ UiActions UiPanel(Rectangle area, UiState& s) {
         };
         for (const auto& l : lines) y += DrawWrapped(l, x, y, w, lh, true) * lh;
     }
-    y += kPad;
+    y += Px(kPad);
 
     EndScissorMode();
     gContentH = y - yStart;
@@ -570,8 +700,8 @@ UiActions UiPanel(Rectangle area, UiState& s) {
 
 void UiToast(Rectangle canvas, const char* msg) {
     const Font& m = F.mono12;
-    const float pad = 8, x = canvas.x + 16, y = canvas.y + 14;
-    const float tw = std::fmin(TextW(m, msg), canvas.width - 32 - 2 * pad);
+    const float pad = Px(8), x = canvas.x + Px(16), y = canvas.y + Px(14);
+    const float tw = std::fmin(TextW(m, msg), canvas.width - Px(32) - 2 * pad);
     const Rectangle box = {x, y, tw + 2 * pad, m.baseSize + 2 * pad};
     DrawRectangleRec(box, pal::panel);
     DrawRectangleLinesEx(box, 1, pal::line);
@@ -585,7 +715,7 @@ void UiHud(Rectangle canvas, const HudValues& h) {
     // .hud: left 16px, bottom 14px, 12px/1.5 mono, muted labels, fg values
     const Font* m = &F.mono12;
     const Font* sb = &F.mono10;
-    const float sub = 4;
+    const float sub = Px(4);
     char a[16], b[16], c[16];
     std::snprintf(a, sizeof a, "%.2f", h.Splus);
     std::snprintf(b, sizeof b, "%.2f", h.Sminus);
@@ -600,9 +730,9 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         full.push_back({"  zoom ", m, pal::muted});
         full.push_back({TextFormat("%.2f×", h.zoom), m, pal::fg});
     }
-    const float lineH = 18;  // 12px × 1.5
-    const float y0 = canvas.y + canvas.height - 14 - lineH + 3;
-    DrawRun(full, canvas.x + 16, y0);
+    const float lineH = Px(18);  // 12px × 1.5
+    const float y0 = canvas.y + canvas.height - Px(14) - lineH + Px(3);
+    DrawRun(full, canvas.x + Px(16), y0);
     // Phase 4 performance line, above the order parameters
     const std::vector<Piece> perf = {
         {TextFormat("%.0f", h.fps), m, pal::fg}, {" fps  ", m, pal::muted},
@@ -611,5 +741,5 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         {h.stepMs > 0 ? TextFormat("%.2f ms", h.stepMs) : "–", m, pal::fg},
         {h.gpu ? "/step (GPU)" : "/step (CPU)", m, pal::muted},
     };
-    DrawRun(perf, canvas.x + 16, y0 - lineH);
+    DrawRun(perf, canvas.x + Px(16), y0 - lineH);
 }

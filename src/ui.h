@@ -2,6 +2,10 @@
 #pragma once
 #include "model.h"
 #include "raylib.h"
+#include "saved.h"
+
+#include <string>
+#include <vector>
 
 namespace pal {  // reference :root palette
 constexpr Color bg = {0x0b, 0x0d, 0x12, 255};
@@ -21,6 +25,7 @@ struct UiState {
     int histCount = 0;     // snapshots available
     int histPos = 0;       // 0 = live, k = k snapshots back
     double histBack = 0;   // model time back from the newest snapshot
+    std::vector<SavedParams> saved;  // user-named parameter sets (the panel edits this list)
 };
 
 // What the panel asked for this frame (applied by main after drawing).
@@ -32,6 +37,8 @@ struct UiActions {
     bool toggleTrails = false;
     int scrubTo = -1;           // History slider moved to this position (snapshots back)
     bool scrubbing = false;     // History slider held
+    bool savedChanged = false;  // the saved list was added to / deleted from: write it to disk
+    std::string savedMsg;       // status for a toast ("Saved “x”"), empty if none
 };
 
 struct HudValues {
@@ -43,7 +50,12 @@ struct HudValues {
     bool gpu = true;
 };
 
-void UiInit();    // after InitWindow: loads fonts and applies the raygui style
+// After InitWindow: loads fonts and applies the raygui style. `scale` multiplies every UI size
+// (the reference's CSS px), normally the monitor's DPI scale, like a browser would.
+void UiInit(float scale);
+void UiSetScale(float scale);  // re-rasterizes the fonts if the scale changed
+float UiScale();
+int UiPanelWidth();            // 300 CSS px × scale
 void UiUnload();
 UiActions UiPanel(Rectangle area, UiState& s);
 void UiHud(Rectangle canvas, const HudValues& h);
@@ -53,3 +65,5 @@ Texture2D UiDiscTexture();  // shared anti-aliased disc sprite (owned by the UI)
 // Returns true if the value changed.
 bool UiStepParam(model::Params& P, char which, int dir);
 bool UiPresetActive(const model::Params& P, int i);
+bool UiSavedActive(const model::Params& P, const SavedParams& e);
+bool UiTextEditing();  // a text box has keyboard focus: main skips its key shortcuts

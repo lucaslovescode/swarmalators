@@ -52,7 +52,9 @@ const char* GpuDescription() {
     return TextFormat("%s | %s", (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
 }
 
-SimGPU::~SimGPU() {
+SimGPU::~SimGPU() { Unload(); }
+
+void SimGPU::Unload() {
     Release();
     for (auto& s : ring_) {
         if (s.fence) glDeleteSync((GLsync)s.fence);
@@ -62,8 +64,14 @@ SimGPU::~SimGPU() {
         if (t.query) glDeleteQueries(1, &t.query);
     if (vao_) rlUnloadVertexArray(vao_);
     if (hist_) rlUnloadShaderBuffer(hist_);
-    for (unsigned int p : {stepProg_, reduceProg_, drawProg_})
-        if (p) rlUnloadShaderProgram(p);
+    for (unsigned int* p : {&stepProg_, &reduceProg_, &drawProg_})
+        if (*p) { rlUnloadShaderProgram(*p); *p = 0; }
+    for (auto& s : ring_) s = Slot{};
+    for (auto& t : timers_) t = Timer{};
+    vao_ = 0;
+    hist_ = 0;
+    histBytes_ = 0;
+    histCap_ = 0;
 }
 
 void SimGPU::Release() {

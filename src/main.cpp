@@ -40,8 +40,10 @@ struct Args {
     bool shotCursor = false;
     bool shotTrails = false;
     int winW = 1280, winH = 800;
+    bool sizeGiven = false;
     int n = 0;  // dev: initial N override (0 = default)
     double zoom = 1.0;  // dev: initial zoom
+    float uiScale = 0;  // UI text/panel scale; 0 = follow the monitor's DPI scale
     int rewindFrames = 0;  // dev: act as if ← is held for the last K frames of --shot
     int screenshotAt = -1; // dev: act as if P is pressed at this frame
 };
@@ -60,9 +62,10 @@ Args ParseArgs(int argc, char** argv) {
         else if (!std::strcmp(s, "--preset")) a.shotPreset = std::atoi(next());
         else if (!std::strcmp(s, "--cursor")) a.shotCursor = true;
         else if (!std::strcmp(s, "--trails")) a.shotTrails = true;
-        else if (!std::strcmp(s, "--size")) std::sscanf(next(), "%dx%d", &a.winW, &a.winH);
+        else if (!std::strcmp(s, "--size")) { std::sscanf(next(), "%dx%d", &a.winW, &a.winH); a.sizeGiven = true; }
         else if (!std::strcmp(s, "--n")) a.n = std::atoi(next());
         else if (!std::strcmp(s, "--zoom")) a.zoom = std::atof(next());
+        else if (!std::strcmp(s, "--ui-scale")) a.uiScale = (float)std::atof(next());
         else if (!std::strcmp(s, "--rewind-frames")) a.rewindFrames = std::atoi(next());
         else if (!std::strcmp(s, "--screenshot-at")) a.screenshotAt = std::atoi(next());
         else if (!std::strcmp(s, "--validate")) {
@@ -77,6 +80,7 @@ Args ParseArgs(int argc, char** argv) {
                         "  --sanity [steps]  headless: run every preset at N=400 and check order parameters\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
+                        "  --ui-scale S      text/panel scale (default: the monitor's DPI scale, e.g. 1.25)\n"
                         "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F]\n");
             std::exit(0);
         }
@@ -330,6 +334,7 @@ int RunValidate(const Args& args) {
                     "rounding (close encounters), not a model mismatch. The 1-step error is the model check.\n",
                     kValidateTol, kFloatLimitedFactor);
     std::printf("\n%s\n", allOk ? "GPU matches the CPU reference." : "GPU/CPU mismatch above tolerance.");
+    gpu.Unload();  // GL objects must go before the context does
     CloseWindow();
     return allOk ? 0 : 1;
 }
@@ -436,7 +441,22 @@ int main(int argc, char** argv) {
         UnloadImage(icon);
     }
 #endif
-    UiInit();
+    // Text and panel follow the monitor's DPI scale (125% -> 1.25), as a browser would for the
+    // reference page; --ui-scale overrides it.
+    auto wantUiScale = [&]() {
+        const float s = args.uiScale > 0 ? args.uiScale : GetWindowScaleDPI().x;
+        return std::clamp(s > 0 ? s : 1.0f, model::kUiScaleMin, model::kUiScaleMax);
+    };
+    UiInit(wantUiScale());
+    if (!args.sizeGiven && UiScale() > 1.0f) {
+        // Grow the default window with the UI so the panel fits as before; stay within 90% of the monitor.
+        const int mon = GetCurrentMonitor();
+        const int w = std::min((int)std::lround(args.winW * UiScale()), (int)(GetMonitorWidth(mon) * 0.9));
+        const int h = std::min((int)std::lround(args.winH * UiScale()), (int)(GetMonitorHeight(mon) * 0.9));
+        SetWindowSize(w, h);
+        SetWindowPosition((GetMonitorWidth(mon) - w) / 2, (GetMonitorHeight(mon) - h) / 2);
+    }
+    TraceLog(LOG_INFO, "UI: scale %.2f", UiScale());
     const HueLut lut;
     const Texture2D dotTex = UiDiscTexture();
 
@@ -447,6 +467,10 @@ int main(int argc, char** argv) {
 
     UiState ui;
     ui.nMax = useGpu ? model::kNMaxGpu : model::kNMaxCpu;
+    // Named parameter sets (addition, user request), kept next to the executable like screenshots/
+    const std::string savedPath = std::string(GetApplicationDirectory()) + "saved_params.txt";
+    ui.saved = LoadSavedParams(savedPath);
+    TraceLog(LOG_INFO, "SAVED: %d parameter sets from %s", (int)ui.saved.size(), savedPath.c_str());
     SimCPU sim(args.seed);  // CPU reference: the simulation in --cpu mode, the RNG/initializer otherwise
     if (args.shotPreset >= 0 && args.shotPreset < model::kNumPresets) {
         ui.P.J = model::kPresets[args.shotPreset].J;
@@ -521,7 +545,9 @@ int main(int argc, char** argv) {
 
     while (!WindowShouldClose()) {
         // --- layout ---
-        const int W = std::max(1, GetScreenWidth() - model::kPanelWidth);
+        UiSetScale(wantUiScale());  // e.g. the window moved to a monitor with another DPI setting
+        const int panelW = UiPanelWidth();
+        const int W = std::max(1, GetScreenWidth() - panelW);
         const int H = std::max(1, GetScreenHeight());
         if (W != canvasW || H != canvasH) {  // resize(): reallocate and clear
             if (canvas.id) UnloadRenderTexture(canvas);
@@ -529,15 +555,17 @@ int main(int argc, char** argv) {
             canvasW = W; canvasH = H;
             clearCanvas();
         }
+        // Shortcuts are off while a text box (saved-parameter name) has keyboard focus.
+        const bool keys = !UiTextEditing();
         // --- zoom: mouse wheel over the canvas, +/- keys, 0 resets ---
         {
             const Vector2 m = GetMousePosition();
             double notches = 0;
             if (IsCursorOnScreen() && m.x >= 0 && m.x < W && m.y >= 0 && m.y < H) notches += GetMouseWheelMove();
-            if (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD)) notches += 1;
-            if (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT)) notches -= 1;
+            if (keys && (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD))) notches += 1;
+            if (keys && (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT))) notches -= 1;
             if (notches != 0) zoom = std::clamp(zoom * std::pow(model::kZoomStep, notches), model::kZoomMin, model::kZoomMax);
-            if (IsKeyPressed(KEY_ZERO) || IsKeyPressed(KEY_KP_0)) zoom = 1.0;
+            if (keys && (IsKeyPressed(KEY_ZERO) || IsKeyPressed(KEY_KP_0))) zoom = 1.0;
         }
         const double scale = std::min(W, H) / model::kScaleDivisor * zoom;
 
@@ -555,27 +583,28 @@ int main(int argc, char** argv) {
         }
 
         // --- keyboard ---
-        if (IsKeyPressed(KEY_SPACE)) ui.paused = !ui.paused;
+        if (keys && IsKeyPressed(KEY_SPACE)) ui.paused = !ui.paused;
         // Reset / trails moved off R / T (the reference's keys) to make room for the K and σ keys
-        if (IsKeyPressed(KEY_BACKSPACE)) init();
-        if (IsKeyPressed(KEY_G)) ui.trails = !ui.trails;
-        if (IsKeyPressed(KEY_P) || frame == args.screenshotAt) screenshotPending = true;  // captured below, without the cursor
+        if (keys && IsKeyPressed(KEY_BACKSPACE)) init();
+        if (keys && IsKeyPressed(KEY_G)) ui.trails = !ui.trails;
+        if ((keys && IsKeyPressed(KEY_P)) || frame == args.screenshotAt) screenshotPending = true;  // captured below, without the cursor
         // Parameter stepping, one slider step per press, repeating while held:
         // Q/W J+/−, E/R K+/−, T/Y σ+/−
         bool keySigma = false;
         {
-            auto pressed = [](int key) { return IsKeyPressed(key) || IsKeyPressedRepeat(key); };
+            auto pressed = [keys](int key) { return keys && (IsKeyPressed(key) || IsKeyPressedRepeat(key)); };
             UiStepParam(ui.P, 'J', (pressed(KEY_Q) ? 1 : 0) - (pressed(KEY_W) ? 1 : 0));
             UiStepParam(ui.P, 'K', (pressed(KEY_E) ? 1 : 0) - (pressed(KEY_R) ? 1 : 0));
             keySigma = UiStepParam(ui.P, 'S', (pressed(KEY_T) ? 1 : 0) - (pressed(KEY_Y) ? 1 : 0));
         }
         if (IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();
-        if (IsKeyPressed(KEY_ESCAPE) && IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE)) ToggleBorderlessWindowed();
+        if (keys && IsKeyPressed(KEY_ESCAPE) && IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE)) ToggleBorderlessWindowed();
 
         // --- rewind: hold ← / → to move through the history (Shift ×4), or drag the History slider ---
-        const bool rewindKey = IsKeyDown(KEY_LEFT) ||
-                               (!args.shot.empty() && frame >= args.shotFrames - args.rewindFrames - 1);
-        const bool forwardKey = IsKeyDown(KEY_RIGHT);
+        const bool rewindKey = (keys && IsKeyDown(KEY_LEFT)) ||
+                               (!args.shot.empty() && args.rewindFrames > 0 &&
+                                frame >= args.shotFrames - args.rewindFrames - 1);
+        const bool forwardKey = keys && IsKeyDown(KEY_RIGHT);
         const bool reviewing = rewindKey || forwardKey || scrubbing;  // the sim holds still meanwhile
         {
             const int rate = (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) ? model::kRewindFastFactor : 1;
@@ -706,7 +735,7 @@ int main(int argc, char** argv) {
         ui.histCount = hist.Count();
         ui.histPos = histPos;
         ui.histBack = hist.Count() > 0 ? (hist.StepBack(0) - hist.StepBack(histPos)) * model::kDt : 0.0;
-        const UiActions act = UiPanel({(float)W, 0, (float)model::kPanelWidth, (float)H}, ui);
+        const UiActions act = UiPanel({(float)W, 0, (float)panelW, (float)H}, ui);
         EndDrawing();
 
         if (!args.shot.empty() && frame == args.shotFrames) {
@@ -723,6 +752,14 @@ int main(int argc, char** argv) {
         }
 
         // --- apply panel actions (the reference handles these as DOM events between frames) ---
+        if (act.savedChanged && !WriteSavedParams(savedPath, ui.saved)) {
+            TraceLog(LOG_WARNING, "SAVED: could not write %s", savedPath.c_str());
+            toast = "Could not write saved_params.txt";
+            toastUntil = GetTime() + kToastSeconds;
+        } else if (!act.savedMsg.empty()) {
+            toast = act.savedMsg;
+            toastUntil = GetTime() + kToastSeconds;
+        }
         if (act.togglePause) ui.paused = !ui.paused;
         if (act.toggleTrails) ui.trails = !ui.trails;
         if (act.reinit || act.reset) {
@@ -741,6 +778,7 @@ int main(int argc, char** argv) {
     }
 
     if (canvas.id) UnloadRenderTexture(canvas);
+    gpu.Unload();  // GL objects must go before the context does (the destructor runs too late)
     UiUnload();
     CloseWindow();
     return 0;

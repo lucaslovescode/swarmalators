@@ -51,7 +51,7 @@ add_custom_command(
   COMMENT "Embedding shaders, fonts and icon"
   VERBATIM)
 
-set(APP_SOURCES src/main.cpp src/sim_cpu.cpp src/sim_gpu.cpp src/ui.cpp ${CMAKE_BINARY_DIR}/embedded_files.cpp)
+set(APP_SOURCES src/main.cpp src/sim_cpu.cpp src/sim_gpu.cpp src/ui.cpp src/saved.cpp ${CMAKE_BINARY_DIR}/embedded_files.cpp)
 if(WIN32)
   # .exe icon; the resource name GLFW_ICON also makes GLFW use it for the window and taskbar
   enable_language(RC)

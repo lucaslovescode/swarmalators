@@ -37,7 +37,8 @@ constexpr float kTrailFade = 0.14f;       // rgba(11,13,18,0.14)
 constexpr float kCursorGlowRadius = 1.4f; // createRadialGradient(..., rr * 1.4)
 constexpr float kCursorDotPx = 2.5f;      // arc(cx, cy, 2.5, ...)
 constexpr float kDashOn = 4.f, kDashOff = 5.f;  // setLineDash([4, 5])
-constexpr int kPanelWidth = 300;          // aside { width: 300px }
+constexpr int kPanelWidth = 300;          // aside { width: 300px } (CSS px; × UI scale on screen)
+constexpr float kUiScaleMin = 0.75f, kUiScaleMax = 3.0f;
 
 // --- scale (Phase 4) ---
 constexpr int kNMin = 50;                 // reference N slider min
