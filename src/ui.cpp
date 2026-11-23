@@ -60,7 +60,7 @@ Texture2D MakeDiscTexture() {
 
 const char* kAllText =
     " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz"
-    "{|}~ θσΣΔωφ·→−±≈ẋ";
+    "{|}~ θσΣΔωφ·→−±≈ẋ×";
 
 Font LoadUiFont(const char* file, int size) {
     const char* path = TextFormat("%sassets/fonts/%s", GetApplicationDirectory(), file);
@@ -198,20 +198,68 @@ constexpr float kCtrlGap = 4;       // .ctrl row gap
 constexpr float kSliderH = 16;      // range input
 constexpr float kThumbR = 7;
 constexpr float kTrackH = 4;
+constexpr float kStepBtnW = 20;     // J/K − / + buttons
+constexpr float kStepBtnGap = 3;
+constexpr float kStepGap = 8;       // between the + button and the value text
+constexpr double kRepeatDelay = 0.4;     // s before a held − / + starts repeating
+constexpr double kRepeatInterval = 0.06; // s between repeats while held
 
 float gScroll = 0;         // panel scroll offset (aside { overflow-y: auto })
 float gContentH = 0;       // measured content height from last frame
 
 double Quantize(double v, double mn, double step) {
-    return mn + std::round((v - mn) / step) * step;
+    const double q = mn + std::round((v - mn) / step) * step;
+    return std::fabs(q) < step * 1e-6 ? 0.0 : q;  // no "-0.00" from rounding residue
 }
 
 // .ctrl: label + value on one row, slider underneath. Returns true when the value changed.
+// A small button that fires once on press and then repeats while held (for stepping values).
+bool RepeatButton(Rectangle r, const char* text) {
+    static Rectangle held = {0, 0, 0, 0};  // the button being held, by its bounds
+    static double nextFire = 0;
+    const int pad = GuiGetStyle(BUTTON, TEXT_PADDING);
+    GuiSetStyle(BUTTON, TEXT_PADDING, 0);
+    GuiSetStyle(BUTTON, TEXT_ALIGNMENT, TEXT_ALIGN_CENTER);
+    GuiButton(r, text);  // draws with hover/pressed styles; firing is handled below
+    GuiSetStyle(BUTTON, TEXT_PADDING, pad);
+
+    const bool over = CheckCollisionPointRec(GetMousePosition(), r);
+    const bool isHeld = held.x == r.x && held.y == r.y && held.width == r.width && held.height == r.height;
+    const double now = GetTime();
+    if (over && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        held = r;
+        nextFire = now + kRepeatDelay;
+        return true;
+    }
+    if (isHeld) {
+        if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) { held = {0, 0, 0, 0}; return false; }
+        if (over && now >= nextFire) { nextFire = now + kRepeatInterval; return true; }
+    }
+    return false;
+}
+
+// .ctrl: label + value on one row, slider underneath. With `stepper`, − / + buttons next to the
+// value nudge it by one `step`. Returns true when the value changed.
 bool SliderCtrl(float x, float& y, float w, const char* label, double& v, double mn, double mx,
-                double step, int decimals) {
+                double step, int decimals, bool stepper = false) {
     Text(F.body13, label, x, y + 1, pal::fg);
     const char* out = TextFormat("%.*f", decimals, v);
     Text(F.mono12, out, x + w - TextW(F.mono12, out), y + 2, pal::accent);
+    bool stepped = false;
+    if (stepper) {
+        // Fixed slot for the value text so the buttons don't shift as its width changes
+        const float valW = TextW(F.mono12, TextFormat("-%.*f", decimals, 0.0));
+        const Rectangle plus = {x + w - valW - kStepGap - kStepBtnW, y, kStepBtnW, kCtrlLabelH};
+        const Rectangle minus = {plus.x - kStepBtnGap - kStepBtnW, y, kStepBtnW, kCtrlLabelH};
+        int dir = 0;
+        if (RepeatButton(minus, "−")) dir = -1;
+        if (RepeatButton(plus, "+")) dir = +1;
+        if (dir != 0) {
+            const double nv = std::clamp(Quantize(v + dir * step, mn, step), mn, mx);
+            stepped = std::fabs(nv - v) > step * 0.5;
+            if (stepped) v = nv;
+        }
+    }
     y += kCtrlLabelH + kCtrlGap;
 
     const Rectangle r = {x, y, w, kSliderH};
@@ -221,8 +269,9 @@ bool SliderCtrl(float x, float& y, float w, const char* label, double& v, double
     if (nv < mn) nv = mn;
     if (nv > mx) nv = mx;
     // Only accept a change when raygui actually moved the value (avoids float round-trip noise).
-    const bool changed = (fv != (float)v) && std::fabs(nv - v) > step * 0.5;
+    bool changed = (fv != (float)v) && std::fabs(nv - v) > step * 0.5;
     if (changed) v = nv;
+    if (stepped) changed = true;
 
     // Draw like a range input with accent-color: track, filled part, round thumb.
     const float f = (float)((v - mn) / (mx - mn));
@@ -288,7 +337,8 @@ Texture2D UiDiscTexture() { return gDisc; }
 
 bool UiPresetActive(const model::Params& P, int i) {
     return std::fabs(model::kPresets[i].J - P.J) < model::kPresetMatchTol &&
-           std::fabs(model::kPresets[i].K - P.K) < model::kPresetMatchTol;
+           std::fabs(model::kPresets[i].K - P.K) < model::kPresetMatchTol &&
+           std::fabs(model::kPresetSigma - P.S) < model::kPresetMatchTol;
 }
 
 UiActions UiPanel(Rectangle area, UiState& s) {
@@ -333,7 +383,8 @@ UiActions UiPanel(Rectangle area, UiState& s) {
             if (Button(r, model::kPresets[i].name, UiPresetActive(P, i), TEXT_ALIGN_LEFT)) {
                 P.J = model::kPresets[i].J;
                 P.K = model::kPresets[i].K;
-                act.reinit = true;
+                P.S = model::kPresetSigma;  // the named states assume identical oscillators
+                act.reinit = true;          // re-init also re-draws ω with the new σ
             }
         }
         const int rows = (model::kNumPresets + 1) / 2;
@@ -343,9 +394,9 @@ UiActions UiPanel(Rectangle area, UiState& s) {
 
     // --- Coupling --- (ranges/steps from the reference <input type=range>)
     GroupLabel("COUPLING", x, y);
-    SliderCtrl(x, y, w, "J · phase → space", P.J, -1, 1, 0.01, 2);
+    SliderCtrl(x, y, w, "J · phase → space", P.J, -1, 1, 0.01, 2, true);
     y += kGroupGap;
-    SliderCtrl(x, y, w, "K · phase sync", P.K, -1.5, 1.5, 0.01, 2);
+    SliderCtrl(x, y, w, "K · phase sync", P.K, -1.5, 1.5, 0.01, 2, true);
     y += kGroupGap;
     if (SliderCtrl(x, y, w, "Frequency spread σ", P.S, 0, 2, 0.01, 2)) act.refreq = true;
     y += kSectionGap;
@@ -373,7 +424,7 @@ UiActions UiPanel(Rectangle area, UiState& s) {
         y += kBtnH + kGroupGap;
     }
     {
-        std::vector<Piece> keys = {{"Space pause · R reset · T trails · F11 fullscreen", &F.mono11, pal::muted}};
+        std::vector<Piece> keys = {{"Space pause · R reset · T trails · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom", &F.mono11, pal::muted}};
         const float lh = 17.6f;  // 11px × 1.6
         y += DrawWrapped(keys, x, y, w, lh, true) * lh;
     }
@@ -421,5 +472,10 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         {"  S", m, pal::muted}, {"−", sb, pal::muted, sub}, {" ", m, pal::muted}, {b, m, pal::fg},
         {"  sync R ", m, pal::muted}, {c, m, pal::fg},
     };
-    DrawRun(run, canvas.x + 16, canvas.y + canvas.height - 14 - 18 + 3);
+    std::vector<Piece> full = run;
+    if (std::fabs(h.zoom - 1.0) > 1e-9) {
+        full.push_back({"  zoom ", m, pal::muted});
+        full.push_back({TextFormat("%.2f×", h.zoom), m, pal::fg});
+    }
+    DrawRun(full, canvas.x + 16, canvas.y + canvas.height - 14 - 18 + 3);
 }

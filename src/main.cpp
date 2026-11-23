@@ -38,6 +38,7 @@ struct Args {
     bool shotTrails = false;
     int winW = 1280, winH = 800;
     int n = 0;  // dev: initial N override (0 = default)
+    double zoom = 1.0;  // dev: initial zoom
 };
 
 Args ParseArgs(int argc, char** argv) {
@@ -56,6 +57,7 @@ Args ParseArgs(int argc, char** argv) {
         else if (!std::strcmp(s, "--trails")) a.shotTrails = true;
         else if (!std::strcmp(s, "--size")) std::sscanf(next(), "%dx%d", &a.winW, &a.winH);
         else if (!std::strcmp(s, "--n")) a.n = std::atoi(next());
+        else if (!std::strcmp(s, "--zoom")) a.zoom = std::atof(next());
         else if (!std::strcmp(s, "--validate")) {
             a.validate = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') a.validateSteps = std::atoi(next());
@@ -68,7 +70,7 @@ Args ParseArgs(int argc, char** argv) {
                         "  --sanity [steps]  headless: run every preset at N=400 and check order parameters\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
-                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N]\n");
+                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z]\n");
             std::exit(0);
         }
     }
@@ -348,6 +350,7 @@ int main(int argc, char** argv) {
     if (args.shotPreset >= 0 && args.shotPreset < model::kNumPresets) {
         ui.P.J = model::kPresets[args.shotPreset].J;
         ui.P.K = model::kPresets[args.shotPreset].K;
+        ui.P.S = model::kPresetSigma;
     }
     ui.trails = args.shotTrails;
     if (args.n > 0) ui.P.N = args.n;
@@ -368,6 +371,7 @@ int main(int argc, char** argv) {
     bool captured = false;   // pointer capture: a press on the canvas keeps the cursor active while dragging
     bool cursorHidden = false;
     HudValues hud;
+    double zoom = std::clamp(args.zoom, model::kZoomMin, model::kZoomMax);  // view zoom, about the canvas center
     long frame = 0;
     GpuStats gpuStats;  // COM + order parameters from reduce.comp, 1–2 frames old
     int lastSteps = 0;
@@ -383,7 +387,17 @@ int main(int argc, char** argv) {
             canvasW = W; canvasH = H;
             clearCanvas();
         }
-        const double scale = std::min(W, H) / model::kScaleDivisor;
+        // --- zoom: mouse wheel over the canvas, +/- keys, 0 resets ---
+        {
+            const Vector2 m = GetMousePosition();
+            double notches = 0;
+            if (IsCursorOnScreen() && m.x >= 0 && m.x < W && m.y >= 0 && m.y < H) notches += GetMouseWheelMove();
+            if (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD)) notches += 1;
+            if (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT)) notches -= 1;
+            if (notches != 0) zoom = std::clamp(zoom * std::pow(model::kZoomStep, notches), model::kZoomMin, model::kZoomMax);
+            if (IsKeyPressed(KEY_ZERO) || IsKeyPressed(KEY_KP_0)) zoom = 1.0;
+        }
+        const double scale = std::min(W, H) / model::kScaleDivisor * zoom;
 
         // --- pointer ---
         const Vector2 mp = GetMousePosition();
@@ -492,6 +506,7 @@ int main(int argc, char** argv) {
                 hud = {true, gpuStats.op.Splus, gpuStats.op.Sminus, gpuStats.op.R};
             }
         }
+        hud.zoom = zoom;
         UiHud({0, 0, (float)W, (float)H}, hud);
 
         const UiActions act = UiPanel({(float)W, 0, (float)model::kPanelWidth, (float)H}, ui);

@@ -29,6 +29,12 @@ constexpr float kCursorDotPx = 2.5f;      // arc(cx, cy, 2.5, ...)
 constexpr float kDashOn = 4.f, kDashOff = 5.f;  // setLineDash([4, 5])
 constexpr int kPanelWidth = 300;          // aside { width: 300px }
 
+// --- zoom (addition, not in the reference: user request) ---
+// The view scale is min(W, H) / 3.2 × zoom, zoomed about the canvas center (the camera follows the COM).
+constexpr double kZoomStep = 1.1;         // per mouse-wheel notch / key press
+constexpr double kZoomMin = 0.1;
+constexpr double kZoomMax = 10.0;
+
 // --- defaults (reference: const P = {...}) ---
 struct Params {
     double J = 1.0;    // phase -> space coupling
@@ -51,5 +57,8 @@ constexpr Preset kPresets[] = {
 };
 constexpr int kNumPresets = sizeof(kPresets) / sizeof(kPresets[0]);
 constexpr double kPresetMatchTol = 1e-6;  // markPreset(): Math.abs(...) < 1e-6
+// Deviation from the reference (user request): presets also set σ = 0, since the named states
+// are for identical oscillators and don't appear at larger frequency spreads.
+constexpr double kPresetSigma = 0.0;
 
 }  // namespace model

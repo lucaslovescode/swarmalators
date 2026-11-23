@@ -30,6 +30,7 @@ struct UiActions {
 struct HudValues {
     bool valid = false;  // reference HUD is empty until the first refresh
     double Splus = 0, Sminus = 0, R = 0;
+    double zoom = 1;     // shown when ≠ 1 (live, not on the 10-frame refresh)
 };
 
 void UiInit();    // after InitWindow: loads fonts and applies the raygui style

@@ -35,7 +35,7 @@ cmake -B build-dbg -DCMAKE_BUILD_TYPE=Debug && cmake --build build-dbg -j
   (CPU rounded to float every step). Close encounters amplify rounding, so some seeds exceed 1e-3 at
   200 steps even for the baseline; those show as PASS* when within 10x of it. It also checks reduce.comp
   against a double computation over the same GPU state. `--cpu` forces the CPU sim (Phase 1 renderer).
-  Dev-only flags: `--seed S`, `--size WxH`, `--shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N]`
+  Dev-only flags: `--seed S`, `--size WxH`, `--shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z]`
   (`--shot` logs a `PERF:` line with FPS and GPU step time; `--n` is clamped to the N slider range).
 
 ## Model (must match the reference exactly)
@@ -68,7 +68,9 @@ if r < 2.5·R:  cursor_i = (d/r) · F · exp(−r²/R²) / r
 - Defaults: J=1, K=0, σ=0, F=1, R=0.35, N=400, Speed=1.
 - Presets (J, K): Static sync (0.1, 1) · Static async (0.1, −1) · Phase wave (1, 0) ·
   Splintered wave (1, −0.5) · Active wave (1, −0.75) · Clumping (−0.5, 0.2).
-  The active preset button is highlighted when J and K match it.
+  **Deviation from the reference (user decision):** a preset also sets σ = 0 (the states need
+  identical oscillators), and its button is highlighted when J, K and σ match it.
+- J and K also have − / + buttons that step by 0.01 (hold to repeat), for stepping through values.
 
 Diagnostics (HUD, bottom-left, refreshed every 10 frames), φ_i = atan2 about the center of mass:
 `S+ = |⟨e^{i(φ+θ)}⟩|`, `S− = |⟨e^{i(φ−θ)}⟩|`, `sync R = |⟨e^{iθ}⟩|`.
@@ -88,6 +90,9 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   Groups: States (preset grid) · Coupling (J, K, σ) · Cursor (strength, radius) ·
   Simulation (N, Speed, Pause/Reset/Trails) · equation/citation footer.
 - Keys: Space pause · R reset · T trails · F11 fullscreen.
+- **Addition (user request, not in the reference):** zoom about the canvas center via mouse wheel over the
+  canvas or +/− keys, 0 resets; 0.1×–10×. It multiplies `scale`, so dot size, cursor radius and the cursor's
+  world mapping all follow it. The HUD shows the zoom when it isn't 1×.
 
 ## Architecture (target)
 
