@@ -11,6 +11,8 @@ layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer StateIn { vec4 stateIn[]; };
 layout(std430, binding = 1) writeonly buffer StateOut { vec4 stateOut[]; };
+// Start position and velocity of this step, (x, y, ẋ, ẏ), for the angular momentum in reduce.comp.
+layout(std430, binding = 4) writeonly buffer MotionOut { vec4 motionOut[]; };
 
 uniform int uN;
 uniform int uRowBegin;     // first agent row of this dispatch
@@ -22,6 +24,8 @@ uniform float uF;          // cursor strength
 uniform float uR;          // cursor radius
 uniform vec2 uMouse;       // cursor, world units
 uniform int uCursorOn;     // pointer over canvas && F > 0
+uniform float uNoise;      // η·sqrt(dt): Euler–Maruyama phase noise (0 = off, the reference model)
+uniform uint uNoiseSeed;   // changes every step; the noise is a hash of (particle, seed)
 
 const float kSoftening = 1e-4;   // r2 = dx² + dy² + 1e-4
 const float kCursorEps = 1e-3;   // r = |d| + 1e-3
@@ -29,6 +33,20 @@ const float kCursorRange = 2.5;  // if (r < R * 2.5)
 const float kTau = 6.28318530717958647692;
 
 shared vec4 tile[TILE];  // x, y, cos θ, sin θ
+
+// PCG hash (Jarzynski & Olano 2020) -> uniform in (0, 1)
+uint pcg(uint v) {
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+float unit01(uint h) { return (float(h >> 8) + 0.5) * (1.0 / 16777216.0); }
+// Standard normal for particle i at this step (Box–Muller)
+float gaussian(int i) {
+    uint h1 = pcg(uint(i) ^ pcg(uNoiseSeed));
+    uint h2 = pcg(h1 ^ 0x9E3779B9u);
+    return sqrt(-2.0 * log(unit01(h1))) * cos(kTau * unit01(h2));
+}
 
 void main() {
     // Every invocation takes part in the tile loads and barriers, even rows outside the range.
@@ -75,6 +93,8 @@ void main() {
     }
     vec2 x = si.xy + u * uDt;
     float th = si.z + (si.w + uK * invN * d) * uDt;
+    if (uNoise > 0.0) th += uNoise * gaussian(i);
     th = mod(th, kTau);  // keep θ in [0, 2π): float32 drifts if it grows unbounded
     stateOut[i] = vec4(x, th, si.w);
+    motionOut[i] = vec4(si.xy, u);
 }

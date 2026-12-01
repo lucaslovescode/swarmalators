@@ -2,6 +2,8 @@
 // Physics runs on the GPU (sim_gpu, compute shaders); sim_cpu is the double-precision reference,
 // used by --validate, --sanity and the --cpu fallback.
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +12,7 @@
 #include <ctime>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "model.h"
@@ -46,6 +49,17 @@ struct Args {
     float uiScale = 0;  // UI text/panel scale; 0 = follow the monitor's DPI scale
     int rewindFrames = 0;  // dev: act as if ← is held for the last K frames of --shot
     int screenshotAt = -1; // dev: act as if P is pressed at this frame
+    // --sweep-K: headless K sweep (angular momentum and order parameters vs K)
+    bool sweep = false;
+    double sweepFrom = 0.0, sweepTo = -1.0, sweepStep = 0.05;
+    double sweepJ = 1.0;
+    int sweepSteps = 4000;
+    bool sweepAdiabatic = false;  // carry the state from one K to the next instead of re-initializing
+    bool sweepGrid = false;       // --sweep-J given: sweep a (J, K) grid
+    double sweepJFrom = -1.0, sweepJTo = 1.0, sweepJStep = 0.1;
+    double eta = 0.0;             // phase noise: initial GUI value and the sweep's
+    bool phasePlot = false;       // dev: start with the (φ, θ) inset on
+    std::string csv;
 };
 
 Args ParseArgs(int argc, char** argv) {
@@ -73,15 +87,49 @@ Args ParseArgs(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') a.validateSteps = std::atoi(next());
         }
         else if (!std::strcmp(s, "--cpu")) a.cpu = true;
+        else if (!std::strcmp(s, "--sweep-K")) {
+            a.sweep = true;
+            if (i + 1 < argc && (argv[i + 1][0] != '-' || std::isdigit((unsigned char)argv[i + 1][1]) ||
+                                 argv[i + 1][1] == '.')) {
+                const char* r = next();
+                double f, t, d;
+                const int got = std::sscanf(r, "%lf:%lf:%lf", &f, &t, &d);
+                if (got >= 2) { a.sweepFrom = f; a.sweepTo = t; }
+                if (got == 3) a.sweepStep = std::fabs(d);
+                if (got < 2) { std::fprintf(stderr, "--sweep-K: expected FROM:TO[:STEP], got '%s'\n", r); std::exit(2); }
+            }
+        }
+        else if (!std::strcmp(s, "--J")) a.sweepJ = std::atof(next());
+        else if (!std::strcmp(s, "--sweep-J")) {
+            a.sweep = true;
+            a.sweepGrid = true;
+            const char* r = next();
+            double f, t, d;
+            const int got = std::sscanf(r, "%lf:%lf:%lf", &f, &t, &d);
+            if (got < 2) { std::fprintf(stderr, "--sweep-J: expected FROM:TO[:STEP], got '%s'\n", r); std::exit(2); }
+            a.sweepJFrom = f; a.sweepJTo = t;
+            if (got == 3) a.sweepJStep = std::fabs(d);
+        }
+        else if (!std::strcmp(s, "--eta")) a.eta = std::clamp(std::atof(next()), 0.0, model::kEtaMax);
+        else if (!std::strcmp(s, "--phase-plot")) a.phasePlot = true;
+        else if (!std::strcmp(s, "--steps")) a.sweepSteps = std::atoi(next());
+        else if (!std::strcmp(s, "--adiabatic")) a.sweepAdiabatic = true;
+        else if (!std::strcmp(s, "--csv")) a.csv = next();
         else if (!std::strcmp(s, "--help") || !std::strcmp(s, "-h")) {
             std::printf("usage: swarmalator [--cpu] [--seed S] [--sanity [steps]] [--validate [steps]]\n"
                         "  --cpu             use the CPU reference simulation instead of compute shaders\n"
                         "  --validate [steps] run CPU and GPU from the same state (default 200 steps), print max error\n"
                         "  --sanity [steps]  headless: run every preset at N=400 and check order parameters\n"
+                        "  --sweep-K [FROM:TO[:STEP]]  headless K sweep (default 0:-1:0.05) printing S+, S-, R,\n"
+                        "                    L_abs and L/L_abs, averaged over the last 20%%. Options: --J J (default 1),\n"
+                        "                    --n N (default 400), --steps S per K (default 4000), --adiabatic (carry\n"
+                        "                    the state over from the previous K), --csv file\n"
+                        "  --sweep-J FROM:TO[:STEP]  with or without --sweep-K: sweep the (J, K) grid instead\n"
+                        "  --eta E           phase noise (0 = the reference model): GUI start value, and the sweeps'\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
                         "  --ui-scale S      text/panel scale (default: the monitor's DPI scale, e.g. 1.25)\n"
-                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F]\n");
+                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F] [--phase-plot]\n");
             std::exit(0);
         }
     }
@@ -100,13 +148,15 @@ int RunSanity(const Args& args) {
     std::printf("Sanity checks: N=%d, sigma=0, dt=%.2f, %d steps (t=%.0f), seed=%llu\n", N, model::kDt,
                 steps, steps * model::kDt, (unsigned long long)args.seed);
     std::printf("Order parameters averaged over the last %d steps.\n\n", avgOver);
-    std::printf("%-16s %6s %6s   %6s %6s %6s   %s\n", "preset", "J", "K", "S+", "S-", "R", "check");
+    std::printf("%-16s %6s %6s   %6s %6s %6s   %9s %9s   %s\n", "preset", "J", "K", "S+", "S-", "R", "L_abs",
+                "L/L_abs", "check");
     bool allOk = true;
     for (int p = 0; p < model::kNumPresets; p++) {
         const auto& pr = model::kPresets[p];
         SimCPU sim(args.seed + p);
         sim.init(N, 0.0);
         OrderParams acc;
+        double accLabs = 0, accLnet = 0;
         int samples = 0;
         const CursorInput noCursor;
         for (int s = 0; s < steps; s++) {
@@ -114,6 +164,8 @@ int RunSanity(const Args& args) {
             if (s >= steps - avgOver && (s % 10 == 0)) {
                 const OrderParams o = sim.orderParams();
                 acc.Splus += o.Splus; acc.Sminus += o.Sminus; acc.R += o.R;
+                const RotationStats r = sim.rotation();
+                accLabs += r.Labs; accLnet += r.Lnet;
                 samples++;
             }
         }
@@ -133,12 +185,137 @@ int RunSanity(const Args& args) {
         } else {
             check = "(info only)";  // CLAUDE.md defines no target for the other presets
         }
-        std::printf("%-16s %6.2f %6.2f   %6.3f %6.3f %6.3f   %-22s %s\n", pr.name, pr.J, pr.K, acc.Splus,
-                    acc.Sminus, acc.R, check.c_str(), check[0] == '(' ? "" : ok ? "PASS" : "FAIL");
+        std::printf("%-16s %6.2f %6.2f   %6.3f %6.3f %6.3f   %9.2e %9.0e   %-22s %s\n", pr.name, pr.J, pr.K,
+                    acc.Splus, acc.Sminus, acc.R, accLabs / samples, accLabs > 0 ? accLnet / accLabs : 0.0,
+                    check.c_str(), check[0] == '(' ? "" : ok ? "PASS" : "FAIL");
         allOk = allOk && ok;
     }
     std::printf("\n%s\n", allOk ? "All sanity checks passed." : "Some sanity checks FAILED.");
     return allOk ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// --sweep-K: order parameters and angular momentum against K (addition, user request)
+// ---------------------------------------------------------------------------------------------
+struct SweepRow {
+    double J = 0, K = 0;
+    OrderParams op;            // averaged
+    double Labs = 0, Lnet = 0; // averaged (see RotationStats)
+    double maxNetRatio = 0;    // max |Lnet| / Labs over the samples: the L = 0 identity, numerically
+};
+
+// Run one (J, K) for `steps` steps from the sim's current state, averaging over the last 20%
+// (sampled every 10 steps, like --sanity).
+SweepRow SweepOne(SimCPU& sim, double J, double K, double eta, int steps) {
+    const model::Params def;
+    const CursorInput noCursor;
+    const int avgOver = std::max(1, steps / 5);
+    SweepRow row;
+    row.J = J;
+    row.K = K;
+    int samples = 0;
+    for (int s = 0; s < steps; s++) {
+        sim.step(model::kDt, J, K, def.F, def.R, noCursor, eta);
+        if (s >= steps - avgOver && (s % 10 == 0 || s == steps - 1)) {
+            const OrderParams o = sim.orderParams();
+            const RotationStats r = sim.rotation();
+            row.op.Splus += o.Splus; row.op.Sminus += o.Sminus; row.op.R += o.R;
+            row.Labs += r.Labs; row.Lnet += r.Lnet;
+            if (r.Labs > 0) row.maxNetRatio = std::max(row.maxNetRatio, std::fabs(r.Lnet) / r.Labs);
+            samples++;
+        }
+    }
+    row.op.Splus /= samples; row.op.Sminus /= samples; row.op.R /= samples;
+    row.Labs /= samples; row.Lnet /= samples;
+    return row;
+}
+
+// FROM, FROM ± STEP, ... up to TO (inclusive, within rounding)
+std::vector<double> SweepValues(double from, double to, double step) {
+    step = std::max(1e-6, std::fabs(step));
+    const double dir = to >= from ? 1.0 : -1.0;
+    std::vector<double> v;
+    for (int k = 0;; k++) {
+        const double x = from + dir * step * k;
+        if (dir * (x - to) > 1e-9) break;
+        v.push_back(std::fabs(x) < 1e-12 ? 0.0 : x);
+    }
+    return v;
+}
+
+int RunSweep(const Args& args) {
+    const model::Params def;
+    const int N = args.n > 0 ? std::clamp(args.n, model::kNMin, model::kNMaxGpu) : (int)def.N;
+    const int steps = std::max(10, args.sweepSteps);
+    const std::vector<double> Ks = SweepValues(args.sweepFrom, args.sweepTo, args.sweepStep);
+    const std::vector<double> Js = args.sweepGrid ? SweepValues(args.sweepJFrom, args.sweepJTo, args.sweepJStep)
+                                                  : std::vector<double>{args.sweepJ};
+    // Row-major: J outer, K inner. An adiabatic sweep walks K at each J from a fresh start.
+    std::vector<SweepRow> rows(Js.size() * Ks.size());
+
+    if (args.sweepGrid)
+        std::printf("(J, K) sweep: J %g..%g (%zu values), K %g..%g (%zu values)", Js.front(), Js.back(), Js.size(),
+                    Ks.front(), Ks.back(), Ks.size());
+    else
+        std::printf("K sweep: J=%.3f", args.sweepJ);
+    std::printf(", N=%d, sigma=0, eta=%g, dt=%.2f, %d steps per point (t=%.0f), seed=%llu, %s\n", N, args.eta,
+                model::kDt, steps, steps * model::kDt, (unsigned long long)args.seed,
+                args.sweepAdiabatic ? "adiabatic (state carried from the previous K)"
+                                    : "fresh start per point (same initial state)");
+    std::printf("Averages over the last %d steps. L_abs = mean |l_i|, l_i = (x_i - COM) x (v_i - mean v);\n"
+                "max|L|/L_abs is the largest net angular momentum seen, relative to L_abs (expect ~0).\n\n",
+                std::max(1, steps / 5));
+
+    // Work items: one point each, or one whole K walk per J when adiabatic.
+    const size_t items = args.sweepAdiabatic ? Js.size() : rows.size();
+    const size_t total = rows.size();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<size_t> next{0}, done{0};
+    auto worker = [&]() {
+        for (size_t it; (it = next++) < items;) {
+            if (args.sweepAdiabatic) {
+                SimCPU sim(args.seed);
+                sim.init(N, 0.0);
+                for (size_t k = 0; k < Ks.size(); k++) {
+                    rows[it * Ks.size() + k] = SweepOne(sim, Js[it], Ks[k], args.eta, steps);
+                    std::fprintf(stderr, "\r%zu / %zu", ++done, total);
+                }
+            } else {
+                SimCPU sim(args.seed);  // the same initial state for every point
+                sim.init(N, 0.0);
+                rows[it] = SweepOne(sim, Js[it / Ks.size()], Ks[it % Ks.size()], args.eta, steps);
+                std::fprintf(stderr, "\r%zu / %zu", ++done, total);
+            }
+        }
+    };
+    const unsigned nThreads = std::max(1u, std::min<unsigned>(std::thread::hardware_concurrency(), (unsigned)items));
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < nThreads; t++) pool.emplace_back(worker);
+    for (auto& t : pool) t.join();
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "\r%*s\r", 24, "");
+
+    std::printf("%7s %7s   %6s %6s %6s   %10s %10s %12s\n", "J", "K", "S+", "S-", "R", "L_abs", "L_net",
+                "max|L|/L_abs");
+    for (const SweepRow& r : rows)
+        std::printf("%7.3f %7.3f   %6.3f %6.3f %6.3f   %10.3e %10.2e %12.1e\n", r.J, r.K, r.op.Splus, r.op.Sminus,
+                    r.op.R, r.Labs, r.Lnet, r.maxNetRatio);
+    std::printf("\n%zu points in %.1f s\n", rows.size(), secs);
+
+    if (!args.csv.empty()) {
+        FILE* f = std::fopen(args.csv.c_str(), "w");
+        if (!f) {
+            std::fprintf(stderr, "could not write %s\n", args.csv.c_str());
+            return 1;
+        }
+        std::fprintf(f, "J,K,N,eta,steps,Splus,Sminus,R,L_abs,L_net,max_net_ratio\n");
+        for (const SweepRow& r : rows)
+            std::fprintf(f, "%.6f,%.6f,%d,%.6g,%d,%.6f,%.6f,%.6f,%.6e,%.6e,%.6e\n", r.J, r.K, N, args.eta, steps,
+                         r.op.Splus, r.op.Sminus, r.op.R, r.Labs, r.Lnet, r.maxNetRatio);
+        std::fclose(f);
+        std::printf("wrote %s\n", args.csv.c_str());
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -148,6 +325,7 @@ constexpr double kValidateTol = 1e-3;      // CLAUDE.md: expect < 1e-3 after 200
 constexpr double kOneStepTol = 1e-5;       // after 1 step only float rounding (~1e-7) separates them
 constexpr double kFloatLimitedFactor = 10; // GPU error within 10x of the float-rounding baseline
 constexpr double kReduceTol = 1e-4;        // reduce.comp float sums vs double (values are O(1))
+constexpr double kRotTol = 1e-3;           // angular momentum, relative to L_abs (float sums of O(1) terms)
 
 struct MaxErr { double x = 0, th = 0; };
 
@@ -206,6 +384,8 @@ int RunValidate(const Args& args) {
                 "max|dth|", "base|dx|", "base|dth|", "result");
     bool allOk = true, anyLimited = false;
     double reduceErr = 0;  // reduce.comp vs double reference over the same GPU state
+    double rotErr = 0;     // reduce.comp angular momentum vs the CPU's, after 1 step from the same state
+    double rotNet = 0;     // max |L_net| / L_abs on the GPU without the cursor (the L = 0 identity)
     std::vector<float> g;
     for (size_t c = 0; c < cases.size(); c++) {
         const Case& k = cases[c];
@@ -229,6 +409,19 @@ int RunValidate(const Args& args) {
         };
         advance(1);
         const MaxErr e1 = Compare(g, cpu);
+        {
+            gpu.Reduce();
+            gpu.Finish();
+            GpuStats got;
+            const RotationStats want = cpu.rotation();
+            if (!gpu.Stats(got) || !got.rot.valid || want.Labs <= 0) {
+                rotErr = 1e9;
+            } else {
+                rotErr = std::max({rotErr, std::fabs(got.rot.Labs - want.Labs) / want.Labs,
+                                   std::fabs(got.rot.Lnet - want.Lnet) / want.Labs});
+                if (!k.cursor) rotNet = std::max(rotNet, std::fabs(got.rot.Lnet) / got.rot.Labs);
+            }
+        }
         if (steps > 1) advance(steps - 1);
         const MaxErr e = Compare(g, cpu);
         MaxErr b;
@@ -269,19 +462,53 @@ int RunValidate(const Args& args) {
         CursorInput cur;
         cur.active = true; cur.x = 0.1; cur.y = -0.2;
         std::vector<float> whole, sliced;
+        gpu.SetPhaseNoise(0.05);  // the noise must not depend on how a step is sliced
         gpu.Upload(init);
         gpu.Step(50, model::kDt, 1.0, -0.75, def.F, def.R, cur);
         gpu.Readback(whole);
         gpu.Upload(init);
         gpu.Step(50, model::kDt, 1.0, -0.75, def.F, def.R, cur, 300);  // 300: not a multiple of 256
         gpu.Readback(sliced);
+        gpu.SetPhaseNoise(0.0);
         double maxDiff = 0;
         for (size_t i = 0; i < whole.size(); i++) maxDiff = std::max(maxDiff, (double)std::fabs(whole[i] - sliced[i]));
         sliceOk = maxDiff == 0.0;
-        std::printf("\nsplit steps (300-row slices) vs whole steps, N=1000, 50 steps: max diff %.1e  %s\n", maxDiff,
+        std::printf("\nsplit steps (300-row slices) vs whole steps, N=1000, 50 steps, eta=0.05: max diff %.1e  %s\n", maxDiff,
                     sliceOk ? "PASS (bit-identical)" : "FAIL");
     }
     allOk = allOk && sliceOk;
+
+    // Phase noise: with K = 0 and ω = 0 each phase is pure Brownian motion, so after time t the
+    // displacements have mean 0 and variance η²·t (positions don't feed back into θ when K = 0).
+    bool noiseOk = true;
+    {
+        const double eta = 0.1;
+        const int nSteps = 200, Nn = 20000;
+        const double t = nSteps * model::kDt;
+        SimCPU init(args.seed + 11);
+        init.init(Nn, 0.0);
+        init.quantizeToFloat();
+        gpu.Upload(init);
+        std::vector<float> a, b;
+        gpu.Readback(a);
+        gpu.SetPhaseNoise(eta);
+        gpu.Step(nSteps, model::kDt, 1.0, 0.0, def.F, def.R, CursorInput{});
+        gpu.SetPhaseNoise(0.0);
+        gpu.Readback(b);
+        double m = 0, v = 0;
+        for (int i = 0; i < Nn; i++) {
+            const double d = std::remainder((double)b[4 * i + 2] - a[4 * i + 2], kTau);
+            m += d; v += d * d;
+        }
+        m /= Nn;
+        v = v / Nn - m * m;
+        const double want = eta * eta * t;
+        // sampling error of the variance ≈ want·sqrt(2/N) ≈ 1%; of the mean ≈ sqrt(want/N)
+        noiseOk = std::fabs(v / want - 1) < 0.05 && std::fabs(m) < 5 * std::sqrt(want / Nn);
+        std::printf("phase noise eta=%.2f, K=0, N=%d, t=%.0f: var %.4f (expect %.4f), mean %+.1e  %s\n", eta, Nn, t, v,
+                    want, m, noiseOk ? "PASS" : "FAIL");
+    }
+    allOk = allOk && noiseOk;
 
     // Rewind snapshots: restore must be exact, and re-running from a restored state must
     // reproduce the original trajectory bit for bit (same state + params -> same result).
@@ -329,6 +556,10 @@ int RunValidate(const Args& args) {
     std::printf("reduce.comp vs double reference (COM, S+, S-, R), all cases: max error %.2e  %s\n", reduceErr,
                 reduceOk ? "PASS" : "FAIL");
     allOk = allOk && reduceOk;
+    const bool rotOk = rotErr < kRotTol && rotNet < kRotTol;
+    std::printf("angular momentum after 1 step, GPU vs CPU (relative to L_abs): max error %.1e; "
+                "GPU |L|/L_abs without cursor: max %.1e  %s\n", rotErr, rotNet, rotOk ? "PASS" : "FAIL");
+    allOk = allOk && rotOk;
     if (anyLimited)
         std::printf("\nPASS* = above %.0e, but within %.0fx of the float32 baseline: the dynamics amplify\n"
                     "rounding (close encounters), not a model mismatch. The 1-step error is the model check.\n",
@@ -422,6 +653,7 @@ double NowMs() {
 int main(int argc, char** argv) {
     const Args args = ParseArgs(argc, argv);
     if (args.sanity) return RunSanity(args);
+    if (args.sweep) return RunSweep(args);
     if (args.validate) return RunValidate(args);
 
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
@@ -478,6 +710,8 @@ int main(int argc, char** argv) {
         ui.P.S = model::kPresetSigma;
     }
     ui.trails = args.shotTrails;
+    ui.P.eta = args.eta;
+    ui.phasePlot = args.phasePlot;
     if (args.n > 0) ui.P.N = std::clamp(args.n, model::kNMin, ui.nMax);
     double camX = 0, camY = 0;
 
@@ -587,6 +821,7 @@ int main(int argc, char** argv) {
         // Reset / trails moved off R / T (the reference's keys) to make room for the K and σ keys
         if (keys && IsKeyPressed(KEY_BACKSPACE)) init();
         if (keys && IsKeyPressed(KEY_G)) ui.trails = !ui.trails;
+        if (keys && IsKeyPressed(KEY_V)) ui.phasePlot = !ui.phasePlot;  // (φ, θ) inset
         if ((keys && IsKeyPressed(KEY_P)) || frame == args.screenshotAt) screenshotPending = true;  // captured below, without the cursor
         // Parameter stepping, one slider step per press, repeating while held:
         // Q/W J+/−, E/R K+/−, T/Y σ+/−
@@ -637,13 +872,14 @@ int main(int argc, char** argv) {
                 // The reference's 12 ms compute budget, measured with GPU timer queries. At large N
                 // that buys less than one step per frame; the step is then split across frames
                 // (adaptive substeps) so the frame rate holds while the simulation slows down.
+                gpu.SetPhaseNoise(ui.P.eta);
                 lastSteps = gpu.Advance(want, model::kStepBudgetMs, model::kDt, ui.P.J, ui.P.K, ui.P.F,
                                         ui.P.R, cursor);
             } else {
                 const double t0 = NowMs();
                 lastSteps = 0;
                 for (int k = 0; k < want; k++) {
-                    sim.step(model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor);
+                    sim.step(model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor, ui.P.eta);
                     lastSteps++;
                     if (NowMs() - t0 > model::kStepBudgetMs) break;
                 }
@@ -711,15 +947,43 @@ int main(int argc, char** argv) {
         DrawTextureRec(canvas.texture, {0, 0, (float)W, (float)-H}, {0, 0}, WHITE);
         EndBlendMode();
 
+        // (φ, θ) phase plot inset (addition, user request): on screen, not in the canvas or screenshots
+        if (ui.phasePlot) {
+            const Rectangle pr = UiPhasePlotFrame({0, 0, (float)W, (float)H});
+            const double dotR = UiPx(model::kPhasePlotDotPx);
+            if (useGpu) {
+                const double cx = gpuStats.comX, cy = gpuStats.comY;  // reduce.comp, 1–2 frames old
+                gpu.DrawPhasePlot(cx, cy, pr.x, pr.y, pr.width, pr.height, GetScreenWidth(), GetScreenHeight(), dotR);
+            } else {
+                double cx, cy;
+                sim.centerOfMass(cx, cy);
+                const Rectangle src = {0, 0, (float)dotTex.width, (float)dotTex.height};
+                const float d = (float)(2 * dotR);
+                for (int i = 0; i < sim.N(); i++) {
+                    double phi = std::atan2(sim.y()[i] - cy, sim.x()[i] - cx);
+                    if (phi < 0) phi += kTau;
+                    double th = std::fmod(sim.theta()[i], kTau);
+                    if (th < 0) th += kTau;
+                    const float px = pr.x + (float)(phi / kTau) * pr.width;
+                    const float py = pr.y + (float)(1 - th / kTau) * pr.height;
+                    DrawTexturePro(dotTex, src, {px - (float)dotR, py - (float)dotR, d, d}, {0, 0}, 0,
+                                   PhaseColor(lut, sim.theta()[i]));
+                }
+            }
+        }
+
         if (frame == 0) shotT0 = GetTime();
         perfFrames++;
         if (++frame % model::kHudEveryFrames == 0) {
             if (!useGpu) {
                 const OrderParams o = sim.orderParams();
                 hud.valid = true; hud.Splus = o.Splus; hud.Sminus = o.Sminus; hud.R = o.R;
+                const RotationStats rs = sim.rotation();
+                hud.rotValid = rs.valid; hud.Labs = rs.Labs; hud.Lnet = rs.Lnet;
             } else if (gpu.Stats(gpuStats)) {
                 hud.valid = true;
                 hud.Splus = gpuStats.op.Splus; hud.Sminus = gpuStats.op.Sminus; hud.R = gpuStats.op.R;
+                hud.rotValid = gpuStats.rot.valid; hud.Labs = gpuStats.rot.Labs; hud.Lnet = gpuStats.rot.Lnet;
             }
             const double now = GetTime();
             hud.fps = perfFrames / std::max(1e-6, now - perfT0);
@@ -729,6 +993,7 @@ int main(int argc, char** argv) {
             perfSteps = 0; perfFrames = 0; perfT0 = now;
         }
         hud.zoom = zoom;
+        hud.eta = ui.P.eta;
         if (GetTime() < toastUntil) UiToast({0, 0, (float)W, (float)H}, toast.c_str());
         UiHud({0, 0, (float)W, (float)H}, hud);
 
@@ -762,6 +1027,7 @@ int main(int argc, char** argv) {
         }
         if (act.togglePause) ui.paused = !ui.paused;
         if (act.toggleTrails) ui.trails = !ui.trails;
+        if (act.togglePhasePlot) ui.phasePlot = !ui.phasePlot;
         if (act.reinit || act.reset) {
             init();
         } else if (act.refreq || keySigma) {

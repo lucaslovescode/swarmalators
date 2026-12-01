@@ -14,6 +14,17 @@ struct OrderParams {
     double Splus = 0, Sminus = 0, R = 0;
 };
 
+// Angular momentum about the center of mass (addition, not in the reference: user request).
+// With unit masses, l_i = (x_i − X) × (v_i − V), where X is the COM, V the mean velocity and v_i the
+// velocity the last step used, all at the state before that step.
+//   Lnet = (1/N) Σ l_i     exactly 0 without the cursor (pair terms are symmetric and central)
+//   Labs = (1/N) Σ |l_i|   how much the agents circulate, in either direction
+// Undefined (valid = false) until a step has been taken from the current state.
+struct RotationStats {
+    bool valid = false;
+    double Labs = 0, Lnet = 0;
+};
+
 class SimCPU {
 public:
     explicit SimCPU(uint64_t seed);
@@ -22,8 +33,8 @@ public:
     void init(int N, double sigma);
     // Re-draw ω ~ σ·N(0,1) without touching positions or phases.
     void setFreqs(double sigma);
-    // One forward-Euler step.
-    void step(double dt, double J, double K, double F, double R, const CursorInput& cursor);
+    // One forward-Euler step; with eta > 0, Euler–Maruyama phase noise (model::kEtaMax comment).
+    void step(double dt, double J, double K, double F, double R, const CursorInput& cursor, double eta = 0.0);
 
     // Full state as 4·N doubles (x, y, θ, ω per agent), for rewind snapshots.
     void getState(double* out) const;
@@ -34,6 +45,7 @@ public:
 
     void centerOfMass(double& mx, double& my) const;
     OrderParams orderParams() const;
+    RotationStats rotation() const;  // of the last step (see RotationStats)
 
     int N() const { return n_; }
     const std::vector<double>& x() const { return x_; }
@@ -48,4 +60,6 @@ private:
     int n_ = 0;
     std::vector<double> x_, y_, th_, w_;
     std::vector<double> vx_, vy_, cs_, sn_, dth_;  // per-step scratch
+    std::vector<double> ox_, oy_, ux_, uy_;        // last step: start positions and velocities
+    bool motion_ = false;                          // ox_.. describe the step that made this state
 };

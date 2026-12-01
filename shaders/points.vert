@@ -1,12 +1,16 @@
 #version 430
-// Draws agents straight from the state SSBO: 6 vertices (two triangles) per agent, no vertex
+// Draws particles straight from the state SSBO: 6 vertices (two triangles) per particle, no vertex
 // buffer. Quads instead of GL_POINTS so the dot size never hits a driver point-size cap.
+// uMode 0: the swarm in world space. uMode 1: the (φ, θ) phase plot (addition, user request):
+// φ = angle about uCam (the COM) across uRect, θ up, both 0 → 2π.
 layout(std430, binding = 0) readonly buffer State { vec4 state[]; };  // x, y, θ, ω
 
 uniform vec2 uCam;       // camera (world units)
 uniform float uScale;    // px per world unit
 uniform vec2 uView;      // canvas size in px
 uniform float uRadius;   // dot radius in px
+uniform int uMode;       // 0 world, 1 phase plot
+uniform vec4 uRect;      // phase plot rectangle in px (x, y, w, h)
 
 out vec2 vLocal;         // px offset from the dot center
 out vec3 vColor;
@@ -39,7 +43,15 @@ void main() {
     // Same mapping as the reference: W/2 + (x - cam) * scale, y down
     float half_ = uRadius + 1.0;  // 1px margin for the anti-aliased edge
     vLocal = kCorners[corner] * half_;
-    vec2 px = uView * 0.5 + (s.xy - uCam) * uScale + vLocal;
+    vec2 px;
+    if (uMode == 1) {
+        vec2 d = s.xy - uCam;
+        float phi = mod(atan(d.y, d.x), kTau);  // same φ as the order parameters (atan2 about the COM)
+        float th = mod(s.z, kTau);
+        px = uRect.xy + vec2(phi / kTau * uRect.z, (1.0 - th / kTau) * uRect.w) + vLocal;
+    } else {
+        px = uView * 0.5 + (s.xy - uCam) * uScale + vLocal;
+    }
     gl_Position = vec4(px.x / uView.x * 2.0 - 1.0, 1.0 - px.y / uView.y * 2.0, 0.0, 1.0);
 
     // hue = θ mod 2π in whole degrees (`h | 0` in the reference)

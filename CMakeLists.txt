@@ -62,7 +62,8 @@ add_executable(swarmalator ${APP_SOURCES})
 target_include_directories(swarmalator PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # raygui header, and raylib's src/ for external/glad.h (raw GL calls: glMemoryBarrier, queries, draws)
 target_include_directories(swarmalator SYSTEM PRIVATE ${raygui_SOURCE_DIR}/src ${raylib_SOURCE_DIR}/src)
-target_link_libraries(swarmalator PRIVATE raylib)
+find_package(Threads REQUIRED)  # --sweep-K runs K values in parallel
+target_link_libraries(swarmalator PRIVATE raylib Threads::Threads)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(swarmalator PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)

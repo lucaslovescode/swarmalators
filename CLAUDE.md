@@ -102,14 +102,46 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   would silently restore the old ω).
 - `--validate` checks restore and re-run are bit-identical, including the last slot at N = 50,000.
 
+## Angular momentum (addition, user request, not in the reference)
+
+- l_i = (x_i − COM) × (v_i − mean v), using the start positions and velocities of the last step
+  (`RotationStats` in `src/sim_cpu.h`). Net L = (1/N) Σ l_i is identically 0 without the cursor (pair terms are
+  symmetric and central); L_abs = (1/N) Σ |l_i| measures circulation. HUD line: `L_abs` and `L/L_abs`.
+- GPU: `step.comp` writes (x0, y0, ẋ, ẏ) to a motion SSBO (binding 4, ping-ponged with the state);
+  `reduce.comp` sums l in its existing passes. Shows "–" after Upload / rewind until the next step completes.
+- `--sanity` prints L_abs and L/L_abs; `--validate` checks them against the CPU after 1 step and that
+  |L|/L_abs ≈ 0 on the GPU.
+- `--sweep-K [FROM:TO[:STEP]]` (default 0:−1:0.05): headless CPU sweep, threads across K values, prints
+  S±, R, L_abs, L_net. Options `--J`, `--n`, `--steps` (per K, default 4000), `--adiabatic` (carry the state
+  across K for hysteresis), `--csv file`.
+
+## Phase noise η (addition, user request, not in the reference: opt-in model change)
+
+- `dθ_i = (ω_i + K/N Σ …) dt + η dW_i`, Euler–Maruyama (θ += drift·dt + η·sqrt(dt)·ξ). Default 0 = the
+  reference model. Slider "Phase noise η" (0–0.5, step 0.005) under Coupling; the HUD shows η when > 0.
+  Presets leave η alone; saved sets store it as an optional 8th field.
+- Why: σ = 0 states that are invariant but unstable (sync at K < 0) otherwise survive on float rounding alone
+  and fake a stability threshold. With η > 0, sync collapses at every K < 0 in t ≈ ln(1/ε)/(λ|K|).
+- GPU noise: PCG hash of (particle, steps since Upload) + Box–Muller in `step.comp`, so split steps get the
+  same noise. `--validate` checks the split path with noise on and the diffusion variance η²t at K = 0.
+- `--eta E` sets the GUI start value and the sweeps' noise.
+
+## (φ, θ) phase plot (addition, user request)
+
+- V or the "Phase plot" button: an inset (top-right of the canvas, 240 CSS px) plotting each particle's phase θ
+  against its angle φ about the COM, both 0 → 2π. Phase waves are diagonal lines (slope ±1 ↔ S∓/S+), sync a
+  horizontal line, async a uniform cloud. GPU: `points.vert` uMode 1, from the SSBO. On screen only, not in
+  screenshots. Dev flag `--phase-plot`.
+- `--sweep-J FROM:TO[:STEP]` (with `--sweep-K`) sweeps the (J, K) grid; `--adiabatic` then walks K per J.
+
 ## Saved parameters (addition, user request, not in the reference)
 
 - SAVED group under States: a name box + Save (or Enter); each saved set is a button that loads it
-  (sets J, K, σ, F, R, N, Speed and re-initializes, like a preset) and is highlighted when J, K, σ and N
+  (sets J, K, σ, F, R, N, Speed, η and re-initializes, like a preset) and is highlighted when J, K, σ and N
   match. × deletes after a second click. Saving under an existing name overwrites it; an empty name
   becomes "J … K … σ …". Shortcuts are off while the name box has focus (Esc / Enter leave it).
 - Stored in `saved_params.txt` next to the executable (`src/saved.*`): one set per line,
-  `name<TAB>J K σ F R N speed`; written to a temp file first, then renamed.
+  `name<TAB>J K σ F R N speed [η]`; written to a temp file first, then renamed.
 
 ## View & look
 
@@ -125,10 +157,10 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   (`GetWindowScaleDPI`, e.g. 1.25 at 125%), as a browser would render the reference; `--ui-scale S`
   overrides it. Fonts are re-rasterized at the scaled size (crisp). The default window size grows by the
   same factor (max 90% of the monitor). Dots and the canvas are not scaled.
-  Groups: States (preset grid) · Coupling (J, K, σ) · Cursor (strength, radius) ·
-  Simulation (N, Speed, Pause/Reset/Trails) · equation/citation footer.
+  Groups: States (preset grid) · Coupling (J, K, σ, + η addition) · Cursor (strength, radius) ·
+  Simulation (N, Speed, History, Pause/Reset/Trails/Phase plot) · equation/citation footer.
 - Keys: Space pause · **Backspace reset · G trails** (moved off the reference's R / T, user decision) ·
-  F11 fullscreen · Q/W J+/− · E/R K+/− · T/Y σ+/− (one slider step, repeats while held) ·
+  V phase plot (addition) · F11 fullscreen · Q/W J+/− · E/R K+/− · T/Y σ+/− (one slider step, repeats while held) ·
   P screenshot: the canvas only (no cursor/HUD/panel) as PNG in `screenshots/` next to the executable.
 - **Addition (user request, not in the reference):** zoom about the canvas center via mouse wheel over the
   canvas or +/− keys, 0 resets; 0.1×–10×. It multiplies `scale`, so dot size, cursor radius and the cursor's

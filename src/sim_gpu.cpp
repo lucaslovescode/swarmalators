@@ -14,7 +14,7 @@
 namespace {
 
 constexpr int kLocalSize = 256;  // must match local_size_x in step.comp / reduce.comp
-constexpr int kResultVec4 = 3;   // reduce.comp result[] size
+constexpr int kResultVec4 = 4;   // reduce.comp result[] size
 constexpr double kTimerSmoothing = 0.2;
 constexpr long long kInitialRows = 8192;  // rows per frame before the first timer result at a new N
 
@@ -77,6 +77,9 @@ void SimGPU::Unload() {
 void SimGPU::Release() {
     for (auto& b : buf_)
         if (b) { rlUnloadShaderBuffer(b); b = 0; }
+    for (auto& b : motion_)
+        if (b) { rlUnloadShaderBuffer(b); b = 0; }
+    motionValid_ = false;
     if (partials_) { rlUnloadShaderBuffer(partials_); partials_ = 0; }
     n_ = 0;
     cur_ = 0;
@@ -107,13 +110,18 @@ bool SimGPU::Load() {
     locCursorOn_ = rlGetLocationUniform(stepProg_, "uCursorOn");
     locRowBegin_ = rlGetLocationUniform(stepProg_, "uRowBegin");
     locRowEnd_ = rlGetLocationUniform(stepProg_, "uRowEnd");
+    locNoise_ = rlGetLocationUniform(stepProg_, "uNoise");
+    locNoiseSeed_ = rlGetLocationUniform(stepProg_, "uNoiseSeed");
     rlocN_ = rlGetLocationUniform(reduceProg_, "uN");
     rlocPass_ = rlGetLocationUniform(reduceProg_, "uPass");
     rlocGroups_ = rlGetLocationUniform(reduceProg_, "uGroups");
+    rlocMotion_ = rlGetLocationUniform(reduceProg_, "uMotion");
     dlocCam_ = rlGetLocationUniform(drawProg_, "uCam");
     dlocScale_ = rlGetLocationUniform(drawProg_, "uScale");
     dlocView_ = rlGetLocationUniform(drawProg_, "uView");
     dlocRadius_ = rlGetLocationUniform(drawProg_, "uRadius");
+    dlocMode_ = rlGetLocationUniform(drawProg_, "uMode");
+    dlocRect_ = rlGetLocationUniform(drawProg_, "uRect");
 
     vao_ = rlLoadVertexArray();  // empty VAO: core profile needs one bound to draw
     for (auto& s : ring_) s.result = rlLoadShaderBuffer(kResultVec4 * 4 * sizeof(float), nullptr, RL_DYNAMIC_READ);
@@ -142,6 +150,7 @@ void SimGPU::Upload(const SimCPU& cpu) {
     if (N != n_) {
         Release();
         for (auto& b : buf_) b = rlLoadShaderBuffer((unsigned)(data.size() * sizeof(float)), nullptr, RL_DYNAMIC_COPY);
+        for (auto& b : motion_) b = rlLoadShaderBuffer((unsigned)(data.size() * sizeof(float)), nullptr, RL_DYNAMIC_COPY);
         partials_ = rlLoadShaderBuffer(Groups(N) * 2 * 4 * sizeof(float), nullptr, RL_DYNAMIC_COPY);
         n_ = N;
         perRowMs_ = 0;  // cost per row scales with N: re-measure
@@ -149,6 +158,8 @@ void SimGPU::Upload(const SimCPU& cpu) {
     }
     cur_ = 0;
     rowsDone_ = 0;
+    motionValid_ = false;
+    stepCounter_ = 0;  // noise = hash(particle, steps since this upload): reproducible per state
     rlUpdateShaderBuffer(buf_[cur_], data.data(), (unsigned)(data.size() * sizeof(float)), 0);
     generation_++;
     statsValid_ = false;
@@ -203,6 +214,8 @@ int SimGPU::RunRows(long long rows, double dt, double J, double K, double F, dou
     rlSetUniform(locR_, &fR, RL_SHADER_UNIFORM_FLOAT, 1);
     rlSetUniform(locMouse_, mouse, RL_SHADER_UNIFORM_VEC2, 1);
     rlSetUniform(locCursorOn_, &on, RL_SHADER_UNIFORM_INT, 1);
+    const float noise = eta_ > 0 ? (float)(eta_ * std::sqrt(dt)) : 0.0f;  // Euler–Maruyama: η·sqrt(dt)
+    rlSetUniform(locNoise_, &noise, RL_SHADER_UNIFORM_FLOAT, 1);
     int completed = 0;
     long long left = rows;
     while (left > 0) {
@@ -210,8 +223,10 @@ int SimGPU::RunRows(long long rows, double dt, double J, double K, double F, dou
         const int end = (int)std::min<long long>(n_, begin + left);
         rlSetUniform(locRowBegin_, &begin, RL_SHADER_UNIFORM_INT, 1);
         rlSetUniform(locRowEnd_, &end, RL_SHADER_UNIFORM_INT, 1);
+        rlSetUniform(locNoiseSeed_, &stepCounter_, RL_SHADER_UNIFORM_UINT, 1);
         rlBindShaderBuffer(buf_[cur_], 0);
         rlBindShaderBuffer(buf_[1 - cur_], 1);
+        rlBindShaderBuffer(motion_[1 - cur_], 4);
         rlComputeShaderDispatch(Groups(end - begin), 1, 1);
         // Make the writes visible to the next dispatch, the reduction and the draw.
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -220,6 +235,8 @@ int SimGPU::RunRows(long long rows, double dt, double J, double K, double F, dou
         if (rowsDone_ == n_) {  // all rows of this step written: swap
             cur_ = 1 - cur_;
             rowsDone_ = 0;
+            motionValid_ = true;
+            stepCounter_++;
             completed++;
         }
     }
@@ -269,6 +286,7 @@ void SimGPU::LoadSnapshot(int slot) {
     const unsigned bytes = (unsigned)(16ll * n_);
     rlCopyShaderBuffer(buf_[cur_], hist_, 0, (unsigned)((long long)slot * bytes), bytes);
     rowsDone_ = 0;
+    motionValid_ = false;  // snapshots hold no velocities: angular momentum resumes after the next step
 }
 
 double SimGPU::StepMs() { return PerRowMs() * n_; }
@@ -289,7 +307,10 @@ void SimGPU::Reduce() {
     rlEnableShader(reduceProg_);
     rlSetUniform(rlocN_, &n_, RL_SHADER_UNIFORM_INT, 1);
     rlSetUniform(rlocGroups_, &groups, RL_SHADER_UNIFORM_INT, 1);
+    const int motion = motionValid_ ? 1 : 0;
+    rlSetUniform(rlocMotion_, &motion, RL_SHADER_UNIFORM_INT, 1);
     rlBindShaderBuffer(buf_[cur_], 0);
+    rlBindShaderBuffer(motion_[cur_], 4);
     rlBindShaderBuffer(partials_, 2);
     rlBindShaderBuffer(slot.result, 3);
     for (int pass = 0; pass < 4; pass++) {
@@ -324,6 +345,9 @@ bool SimGPU::Stats(GpuStats& out) {
         stats_.op.Splus = std::hypot(r[4], r[5]);
         stats_.op.Sminus = std::hypot(r[6], r[7]);
         stats_.op.R = std::hypot(r[8], r[9]);
+        stats_.rot.valid = r[14] != 0.0f;
+        stats_.rot.Lnet = r[10];
+        stats_.rot.Labs = r[11];
         statsValid_ = true;
         break;
     }
@@ -342,9 +366,36 @@ void SimGPU::Draw(double camX, double camY, double scale, int W, int H, double r
     rlSetUniform(dlocScale_, &fs, RL_SHADER_UNIFORM_FLOAT, 1);
     rlSetUniform(dlocView_, view, RL_SHADER_UNIFORM_VEC2, 1);
     rlSetUniform(dlocRadius_, &fr, RL_SHADER_UNIFORM_FLOAT, 1);
+    const int mode = 0;
+    rlSetUniform(dlocMode_, &mode, RL_SHADER_UNIFORM_INT, 1);
     rlBindShaderBuffer(buf_[cur_], 0);
     rlEnableVertexArray(vao_);
     rlDisableBackfaceCulling();  // quad winding flips with the y-down mapping
+    glDrawArrays(GL_TRIANGLES, 0, 6 * n_);
+    rlEnableBackfaceCulling();
+    rlDisableVertexArray();
+    rlDisableShader();
+}
+
+void SimGPU::DrawPhasePlot(double comX, double comY, float x, float y, float w, float h, int W, int H,
+                           double radiusPx) {
+    if (!drawProg_ || n_ == 0) return;
+    rlDrawRenderBatchActive();  // the inset frame drawn by the UI goes first
+    rlEnableShader(drawProg_);
+    const float com[2] = {(float)comX, (float)comY};
+    const float view[2] = {(float)W, (float)H};
+    const float rect[4] = {x, y, w, h};
+    const float fs = 1.0f, fr = (float)radiusPx;
+    const int mode = 1;
+    rlSetUniform(dlocCam_, com, RL_SHADER_UNIFORM_VEC2, 1);  // uCam = the COM in this mode
+    rlSetUniform(dlocScale_, &fs, RL_SHADER_UNIFORM_FLOAT, 1);
+    rlSetUniform(dlocView_, view, RL_SHADER_UNIFORM_VEC2, 1);
+    rlSetUniform(dlocRadius_, &fr, RL_SHADER_UNIFORM_FLOAT, 1);
+    rlSetUniform(dlocMode_, &mode, RL_SHADER_UNIFORM_INT, 1);
+    rlSetUniform(dlocRect_, rect, RL_SHADER_UNIFORM_VEC4, 1);
+    rlBindShaderBuffer(buf_[cur_], 0);
+    rlEnableVertexArray(vao_);
+    rlDisableBackfaceCulling();
     glDrawArrays(GL_TRIANGLES, 0, 6 * n_);
     rlEnableBackfaceCulling();
     rlDisableVertexArray();

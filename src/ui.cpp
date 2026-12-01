@@ -67,7 +67,7 @@ Texture2D MakeDiscTexture() {
 
 const char* kAllText =
     " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz"
-    "{|}~ θσΣΔωφ·→←−±≈ẋ×–…“”";
+    "{|}~ θσΣΔωφπη·→←−±≈ẋ×–…“”";
 
 Font LoadUiFont(const char* file, int size) {
     const EmbeddedFile* ef = FindEmbedded(TextFormat("assets/fonts/%s", file));
@@ -336,6 +336,7 @@ struct Range { double mn, mx, step; };
 constexpr Range kRangeJ = {-1, 1, 0.01};
 constexpr Range kRangeK = {-1.5, 1.5, 0.01};
 constexpr Range kRangeS = {0, 2, 0.01};
+constexpr Range kRangeEta = {0, model::kEtaMax, model::kEtaStep};  // addition: phase noise
 
 // History scrub slider: left = oldest snapshot, right = live. Sets act.scrubTo / act.scrubbing.
 void HistorySlider(float x, float& y, float w, const UiState& s, UiActions& act) {
@@ -449,8 +450,9 @@ void SavedGroup(float x, float& y, float w, UiState& s, UiActions& act) {
         name.erase(0, name.find_first_not_of(' '));
         name.erase(name.find_last_not_of(' ') + 1);
         if (name.empty())
-            name = TextFormat("J %.2f  K %.2f  σ %.2f%s", P.J, P.K, P.S,
-                              (int)P.N != 400 ? TextFormat("  N %d", (int)P.N) : "");
+            name = TextFormat("J %.2f  K %.2f  σ %.2f%s%s", P.J, P.K, P.S,
+                              (int)P.N != 400 ? TextFormat("  N %d", (int)P.N) : "",
+                              P.eta > 0 ? TextFormat("  η %.3f", P.eta) : "");
         bool replaced = false;
         for (auto& e : s.saved)
             if (e.name == name) { e.P = P; replaced = true; }
@@ -636,6 +638,9 @@ UiActions UiPanel(Rectangle area, UiState& s) {
     y += Px(kGroupGap);
     if (SliderCtrl(x, y, w, "Frequency spread σ", P.S, kRangeS.mn, kRangeS.mx, kRangeS.step, 2, true))
         act.refreq = true;
+    y += Px(kGroupGap);
+    // Addition (user request): opt-in phase noise, 0 = the reference model
+    SliderCtrl(x, y, w, "Phase noise η", P.eta, kRangeEta.mn, kRangeEta.mx, kRangeEta.step, 3, true);
     y += Px(kSectionGap);
 
     // --- Cursor ---
@@ -654,16 +659,18 @@ UiActions UiPanel(Rectangle area, UiState& s) {
     HistorySlider(x, y, w, s, act);
     y += Px(kGroupGap);
     {
-        const float bw = (w - 2 * Px(kBtnGap)) / 3;
+        const float bw = (w - Px(kBtnGap)) / 2;
+        const float x2 = x + bw + Px(kBtnGap);
         if (Button({x, y, bw, Px(kBtnH)}, s.paused ? "Play" : "Pause", s.paused, TEXT_ALIGN_CENTER))
             act.togglePause = true;
-        if (Button({x + bw + Px(kBtnGap), y, bw, Px(kBtnH)}, "Reset", false, TEXT_ALIGN_CENTER)) act.reset = true;
-        if (Button({x + 2 * (bw + Px(kBtnGap)), y, bw, Px(kBtnH)}, "Trails", s.trails, TEXT_ALIGN_CENTER))
-            act.toggleTrails = true;
+        if (Button({x2, y, bw, Px(kBtnH)}, "Reset", false, TEXT_ALIGN_CENTER)) act.reset = true;
+        y += Px(kBtnH) + Px(kBtnGap);
+        if (Button({x, y, bw, Px(kBtnH)}, "Trails", s.trails, TEXT_ALIGN_CENTER)) act.toggleTrails = true;
+        if (Button({x2, y, bw, Px(kBtnH)}, "Phase plot", s.phasePlot, TEXT_ALIGN_CENTER)) act.togglePhasePlot = true;
         y += Px(kBtnH) + Px(kGroupGap);
     }
     {
-        std::vector<Piece> keys = {{"Space pause · Backspace reset · G trails · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom · "
+        std::vector<Piece> keys = {{"Space pause · Backspace reset · G trails · V phase plot · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom · "
                                    "Hold ← rewind, → forward (Shift ×4) · Q/W J+/− · E/R K+/− · T/Y σ+/− · P screenshot",
                                    &F.mono11, pal::muted}};
         const float lh = Px(17.6f);  // 11px × 1.6
@@ -726,6 +733,10 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         {"  sync R ", m, pal::muted}, {c, m, pal::fg},
     };
     std::vector<Piece> full = run;
+    if (h.eta > 0) {
+        full.push_back({"  η ", m, pal::muted});
+        full.push_back({TextFormat("%.3f", h.eta), m, pal::fg});
+    }
     if (std::fabs(h.zoom - 1.0) > 1e-9) {
         full.push_back({"  zoom ", m, pal::muted});
         full.push_back({TextFormat("%.2f×", h.zoom), m, pal::fg});
@@ -733,6 +744,15 @@ void UiHud(Rectangle canvas, const HudValues& h) {
     const float lineH = Px(18);  // 12px × 1.5
     const float y0 = canvas.y + canvas.height - Px(14) - lineH + Px(3);
     DrawRun(full, canvas.x + Px(16), y0);
+    // Angular momentum line (addition, user request): circulation L_abs and the net L relative to it,
+    // which is 0 up to float rounding unless the cursor pushes (see RotationStats in sim_cpu.h).
+    const char* labs = h.rotValid ? TextFormat("%.2e", h.Labs) : "–";
+    const char* ratio = h.rotValid && h.Labs > 0 ? TextFormat("%+.0e", h.Lnet / h.Labs) : "–";
+    const std::vector<Piece> rot = {
+        {"L", m, pal::muted}, {"abs", sb, pal::muted, sub}, {" ", m, pal::muted}, {labs, m, pal::fg},
+        {"  L/L", m, pal::muted}, {"abs", sb, pal::muted, sub}, {" ", m, pal::muted}, {ratio, m, pal::fg},
+    };
+    DrawRun(rot, canvas.x + Px(16), y0 - lineH);
     // Phase 4 performance line, above the order parameters
     const std::vector<Piece> perf = {
         {TextFormat("%.0f", h.fps), m, pal::fg}, {" fps  ", m, pal::muted},
@@ -741,5 +761,32 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         {h.stepMs > 0 ? TextFormat("%.2f ms", h.stepMs) : "–", m, pal::fg},
         {h.gpu ? "/step (GPU)" : "/step (CPU)", m, pal::muted},
     };
-    DrawRun(perf, canvas.x + Px(16), y0 - lineH);
+    DrawRun(perf, canvas.x + Px(16), y0 - 2 * lineH);
+}
+
+float UiPx(float cssPx) { return Px(cssPx); }
+
+Rectangle UiPhasePlotFrame(Rectangle canvas) {
+    const Font& m = F.mono11;
+    const float size = Px(model::kPhasePlotPx), margin = Px(model::kPhasePlotMargin);
+    const Rectangle box = {canvas.x + canvas.width - margin - size, canvas.y + margin, size, size};
+    DrawRectangleRec(box, Fade(pal::panel, 0.92f));
+    DrawRectangleLinesEx(box, 1, pal::line);
+    // plot area, leaving room for the tick labels on the left and bottom and a title on top
+    const float padL = TextW(m, "2π") + Px(10), padB = m.baseSize + Px(10), padT = m.baseSize + Px(10),
+                padR = Px(10);
+    const Rectangle r = {box.x + padL, box.y + padT, box.width - padL - padR, box.height - padT - padB};
+    DrawRectangleLinesEx(r, 1, pal::line);
+    DrawLineEx({r.x + r.width / 2, r.y}, {r.x + r.width / 2, r.y + r.height}, 1, Fade(pal::line, 0.6f));
+    DrawLineEx({r.x, r.y + r.height / 2}, {r.x + r.width, r.y + r.height / 2}, 1, Fade(pal::line, 0.6f));
+    Text(m, "θ vs φ (angle about COM)", box.x + Px(8), box.y + Px(5), pal::muted);
+    const char* ticks[3] = {"0", "π", "2π"};
+    for (int k = 0; k < 3; k++) {
+        const float fx = r.x + r.width * k / 2.f, fy = r.y + r.height * (1 - k / 2.f);
+        Text(m, ticks[k], fx - TextW(m, ticks[k]) / 2, r.y + r.height + Px(3), pal::muted);
+        Text(m, ticks[k], r.x - Px(4) - TextW(m, ticks[k]), fy - m.baseSize / 2.f, pal::muted);
+    }
+    Text(m, "φ", r.x + r.width * 0.75f - TextW(m, "φ") / 2, r.y + r.height + Px(3), pal::fg);
+    Text(m, "θ", r.x - Px(4) - TextW(m, "θ"), r.y + r.height * 0.75f - m.baseSize / 2.f, pal::fg);
+    return r;
 }

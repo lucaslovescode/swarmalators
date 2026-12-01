@@ -19,6 +19,8 @@ void SimCPU::init(int N, double sigma) {
     n_ = N;
     x_.assign(N, 0); y_.assign(N, 0); th_.assign(N, 0); w_.assign(N, 0);
     vx_.assign(N, 0); vy_.assign(N, 0); cs_.assign(N, 0); sn_.assign(N, 0); dth_.assign(N, 0);
+    ox_.assign(N, 0); oy_.assign(N, 0); ux_.assign(N, 0); uy_.assign(N, 0);
+    motion_ = false;
     for (int i = 0; i < N; i++) {
         x_[i] = (uniform() * 2 - 1) * model::kInitHalfWidth;
         y_[i] = (uniform() * 2 - 1) * model::kInitHalfWidth;
@@ -36,7 +38,7 @@ void SimCPU::setFreqs(double sigma) {
     }
 }
 
-void SimCPU::step(double dt, double J, double K, double F, double R, const CursorInput& cursor) {
+void SimCPU::step(double dt, double J, double K, double F, double R, const CursorInput& cursor, double eta) {
     const int N = n_;
     const double invN = 1.0 / N;
     std::fill(vx_.begin(), vx_.end(), 0.0);
@@ -65,6 +67,8 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
     }
 
     const bool on = cursor.active && F > 0;
+    const double kick = eta > 0 ? eta * std::sqrt(dt) : 0.0;  // Euler–Maruyama: η·sqrt(dt)·ξ
+    std::normal_distribution<double> gauss(0.0, 1.0);
     for (int i = 0; i < N; i++) {
         double ux = vx_[i] * invN, uy = vy_[i] * invN;
         if (on) {
@@ -75,9 +79,12 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
                 ux += dx / r * m; uy += dy / r * m;
             }
         }
+        ox_[i] = x_[i]; oy_[i] = y_[i]; ux_[i] = ux; uy_[i] = uy;
         x_[i] += ux * dt; y_[i] += uy * dt;
         th_[i] += (w_[i] + K * invN * dth_[i]) * dt;
+        if (kick > 0) th_[i] += kick * gauss(rng_);
     }
+    motion_ = true;
 }
 
 void SimCPU::getState(double* out) const {
@@ -90,6 +97,7 @@ void SimCPU::setState(const double* in) {
     for (int i = 0; i < n_; i++) {
         x_[i] = in[4 * i]; y_[i] = in[4 * i + 1]; th_[i] = in[4 * i + 2]; w_[i] = in[4 * i + 3];
     }
+    motion_ = false;  // the stored velocities belong to another state
 }
 
 void SimCPU::quantizeToFloat() {
@@ -120,4 +128,21 @@ OrderParams SimCPU::orderParams() const {
         o.R = std::hypot(sr, si) / n_;
     }
     return o;
+}
+
+RotationStats SimCPU::rotation() const {
+    RotationStats st;
+    if (!motion_ || n_ == 0) return st;
+    double cx = 0, cy = 0, vx = 0, vy = 0;
+    for (int i = 0; i < n_; i++) { cx += ox_[i]; cy += oy_[i]; vx += ux_[i]; vy += uy_[i]; }
+    cx /= n_; cy /= n_; vx /= n_; vy /= n_;
+    for (int i = 0; i < n_; i++) {
+        const double l = (ox_[i] - cx) * (uy_[i] - vy) - (oy_[i] - cy) * (ux_[i] - vx);
+        st.Lnet += l;
+        st.Labs += std::fabs(l);
+    }
+    st.Lnet /= n_;
+    st.Labs /= n_;
+    st.valid = true;
+    return st;
 }

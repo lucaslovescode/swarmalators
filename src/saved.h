@@ -1,5 +1,6 @@
 // Named parameter sets saved by the user (addition, not in the reference: user request).
-// Stored as text next to the executable, one set per line: name<TAB>J K σ F R N speed.
+// Stored as text next to the executable, one set per line: name<TAB>J K σ F R N speed [η].
+// η (phase noise) was added later; lines without it load with η = 0.
 #pragma once
 #include "model.h"
 

@@ -57,6 +57,18 @@ constexpr double kZoomStep = 1.1;         // per mouse-wheel notch / key press
 constexpr double kZoomMin = 0.1;
 constexpr double kZoomMax = 10.0;
 
+// --- phase noise (addition, not in the reference: user request) ---
+// Opt-in, off by default: dθ_i = (ω_i + K/N Σ ...) dt + η dW_i, integrated with Euler–Maruyama
+// (θ += drift·dt + η·sqrt(dt)·ξ, ξ ~ N(0,1) per particle per step). It gives unstable fixed points
+// (e.g. sync at K < 0) a physical perturbation instead of float rounding.
+constexpr double kEtaMax = 0.5;
+constexpr double kEtaStep = 0.005;
+
+// --- (φ, θ) phase plot (addition, user request): inset over the canvas, top-right ---
+constexpr float kPhasePlotPx = 240.f;     // CSS px square (× UI scale)
+constexpr float kPhasePlotMargin = 16.f;  // CSS px from the canvas edges
+constexpr float kPhasePlotDotPx = 1.6f;   // dot radius (× UI scale)
+
 // --- defaults (reference: const P = {...}) ---
 struct Params {
     double J = 1.0;    // phase -> space coupling
@@ -66,6 +78,7 @@ struct Params {
     double R = 0.35;   // cursor radius
     double N = 400;    // swarmalators
     double V = 1.0;    // speed
+    double eta = 0.0;  // phase noise (addition, user request; 0 = the reference model, see kEtaMax)
 };
 
 struct Preset { const char* name; double J, K; };

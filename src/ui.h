@@ -20,6 +20,7 @@ struct UiState {
     model::Params P;
     bool paused = false;
     bool trails = false;
+    bool phasePlot = false;  // (φ, θ) inset (addition, user request)
     int nMax = model::kNMaxGpu;  // N slider max (kNMaxCpu in --cpu mode)
     // rewind (set by main each frame)
     int histCount = 0;     // snapshots available
@@ -35,6 +36,7 @@ struct UiActions {
     bool reset = false;         // Reset button
     bool togglePause = false;
     bool toggleTrails = false;
+    bool togglePhasePlot = false;
     int scrubTo = -1;           // History slider moved to this position (snapshots back)
     bool scrubbing = false;     // History slider held
     bool savedChanged = false;  // the saved list was added to / deleted from: write it to disk
@@ -44,7 +46,11 @@ struct UiActions {
 struct HudValues {
     bool valid = false;  // reference HUD is empty until the first refresh
     double Splus = 0, Sminus = 0, R = 0;
+    // angular momentum about the COM (addition, see RotationStats): mean |l_i| and net / that
+    bool rotValid = false;
+    double Labs = 0, Lnet = 0;
     double zoom = 1;     // shown when ≠ 1 (live, not on the 10-frame refresh)
+    double eta = 0;      // phase noise, shown when > 0 (it changes the model)
     // performance line (Phase 4), refreshed with the rest
     double fps = 0, stepsPerFrame = 0, stepMs = 0;
     bool gpu = true;
@@ -60,6 +66,10 @@ void UiUnload();
 UiActions UiPanel(Rectangle area, UiState& s);
 void UiHud(Rectangle canvas, const HudValues& h);
 void UiToast(Rectangle canvas, const char* msg);  // small status box, top-left of the canvas
+// (φ, θ) phase-plot inset, top-right of the canvas: draws the frame and axes, returns the plot area
+// the particles go in (φ = 0 → 2π left to right, θ = 0 → 2π bottom to top).
+Rectangle UiPhasePlotFrame(Rectangle canvas);
+float UiPx(float cssPx);  // CSS px × UI scale
 Texture2D UiDiscTexture();  // shared anti-aliased disc sprite (owned by the UI)
 // Step J ('J'), K ('K') or σ ('S') by one slider step (dir = ±1), same as its − / + buttons.
 // Returns true if the value changed.
