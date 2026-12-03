@@ -88,6 +88,10 @@ constexpr double kDtStep = 0.005;
 // Large J or K make the forward-Euler step with dt = 0.05 coarse (|J|·dt, |K|·dt·⟨1/r⟩ per step).
 constexpr double kCouplingBoundMax = 10.0;
 
+// --- strip chart (addition, user request): S+, S−, R and Ω over the last kStripWindow units of model time ---
+constexpr double kStripWindow = 100.0;
+constexpr float kStripW = 380.f, kStripH = 230.f;  // CSS px (× UI scale), bottom-right of the canvas
+
 // --- (φ, θ) phase plot (addition, user request): inset over the canvas, top-right ---
 constexpr float kPhasePlotPx = 240.f;     // CSS px square (× UI scale)
 constexpr float kPhasePlotMargin = 16.f;  // CSS px from the canvas edges

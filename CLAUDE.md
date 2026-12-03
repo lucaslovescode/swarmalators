@@ -151,6 +151,13 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   dt 0.05 and scale to keep the same model time). `--validate` checks 1 step at dt 0.02 vs the CPU.
 - Result: J = 5, K = −1.5 (S− ≈ 0.88, L_abs ≈ 33) is unchanged at dt 0.025 and 0.0125, so it is physical.
 
+## Strip chart (addition, user request)
+
+- Menu → View → "Order-parameter chart", or C: an inset at the bottom-right of the canvas with S+, S−, R (fixed 0–1
+  axis; dataviz palette slots 1–3, dark steps) and Ω = L / I (own symmetric axis) over the last 100 units of model
+  time (`model::kStripWindow`). One sample per frame that stepped (`strip` in main.cpp, GPU stats 1–2 frames old).
+  Rewinding shows the chart up to the shown snapshot; resuming drops the discarded future. Dev flag `--strip`.
+
 ## Co-rotating frame (addition, user request: view only, the dynamics are unchanged)
 
 - "Co-rotating frame" in the Menu dropdown: the view turns about the COM at the swarm's mean angular velocity
@@ -192,13 +199,13 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   overrides it. Fonts are re-rasterized at the scaled size (crisp). The default window size grows by the
   same factor (max 90% of the monitor). Dots and the canvas are not scaled.
   **Menu (addition, user request):** a "Menu ▾" button at the top-left of the canvas opens a dropdown with tabs
-  (`UiMenu`): *Model* (Phase noise η, Torque τ, Time step dt: checked = on with its slider), *View* (Co-rotating
+  (`UiMenu`): *Model* (Phase noise η, Torque τ, Time step dt: checked = on with its slider), *View* (Order-parameter chart, Co-rotating
   frame) and *Experiment* (Custom J, K ranges). It stays open while
   the canvas is used (closes with the button or Esc); the canvas pointer ignores it (`UiMenuRect`).
   Panel groups: States (preset grid) · Coupling (J, K, σ) · Cursor (strength, radius) ·
   Simulation (N, Speed, History, Pause/Reset/Trails/Phase plot) · equation/citation footer.
 - Keys: Space pause · **Backspace reset · G trails** (moved off the reference's R / T, user decision) ·
-  V phase plot (addition) · F11 fullscreen · Q/W J+/− · E/R K+/− · T/Y σ+/− (one slider step, repeats while held) ·
+  V phase plot (addition) · C strip chart (addition) · F11 fullscreen · Q/W J+/− · E/R K+/− · T/Y σ+/− (one slider step, repeats while held) ·
   P screenshot: the canvas only (no cursor/HUD/panel) as PNG in `screenshots/` next to the executable.
 - **Addition (user request, not in the reference):** zoom about the canvas center via mouse wheel over the
   canvas or +/− keys, 0 resets; 0.1×–10×. It multiplies `scale`, so dot size, cursor radius and the cursor's

@@ -21,6 +21,7 @@ struct UiState {
     bool paused = false;
     bool trails = false;
     bool phasePlot = false;  // (φ, θ) inset (addition, user request)
+    bool strip = false;      // order-parameter strip chart (addition, user request)
     // co-rotating frame (addition, user request; view only): the view turns at the swarm's Ω = L / I
     bool frameOn = false;
     int nMax = model::kNMaxGpu;  // N slider max (kNMaxCpu in --cpu mode)
@@ -72,6 +73,12 @@ void UiUnload();
 UiActions UiPanel(Rectangle area, UiState& s);
 void UiHud(Rectangle canvas, const HudValues& h);
 void UiToast(Rectangle canvas, const char* msg);  // small status box, top-left of the canvas (below Menu)
+// One strip-chart sample: model time and the diagnostics at that time.
+struct StripSample { double t; float Sp, Sm, R, Om; };
+// Strip chart inset, bottom-right of the canvas: S+, S−, R (0–1) and Ω = L / I over the model-time window
+// ending at tNow (the shown state; samples after it are skipped while rewinding).
+void UiStripChart(Rectangle canvas, const std::vector<StripSample>& samples, double tNow);
+
 // "Menu" button + dropdown at the top-left of the canvas (addition, user request): checkable phase noise η,
 // torque τ (checked = on, with its slider), co-rotating frame (shows frameOmega = L / I) and custom J, K ranges.
 void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaValid);

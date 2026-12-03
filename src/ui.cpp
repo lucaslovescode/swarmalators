@@ -754,7 +754,7 @@ UiActions UiPanel(Rectangle area, UiState& s) {
         y += Px(kBtnH) + Px(kGroupGap);
     }
     {
-        std::vector<Piece> keys = {{"Space pause · Backspace reset · G trails · V phase plot · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom · "
+        std::vector<Piece> keys = {{"Space pause · Backspace reset · G trails · V phase plot · C chart · F11 fullscreen · Wheel or +/− zoom · 0 reset zoom · "
                                    "Hold ← rewind, → forward (Shift ×4) · Q/W J+/− · E/R K+/− · T/Y σ+/− · P screenshot",
                                    &F.mono11, pal::muted}};
         const float lh = Px(17.6f);  // 11px × 1.6
@@ -953,6 +953,8 @@ void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaVali
         if (P.dtOn) SliderCtrl(x, y, w, "Time step dt", P.dt, kRangeDt.mn, kRangeDt.mx, kRangeDt.step, 3, true, &P.dtOn);
         else CheckRow(x, y, "Time step dt (0.05)", P.dtOn);
     } else if (gMenuTab == 1) {
+        CheckRow(x, y, "Order-parameter chart (C)", s.strip);
+        y += Px(kMenuItemGap);
         // Co-rotating frame (view only): turns with the swarm's mean angular velocity Ω = L / I
         CheckRow(x, y, "Co-rotating frame", s.frameOn);
         if (s.frameOn) {
@@ -978,6 +980,104 @@ void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaVali
     y += pad;
     gMenuH = y - drop.y;
     gMenuBlock = {btn.x, btn.y, drop.width, drop.y + drop.height - btn.y};
+}
+
+// --- strip chart (addition, user request) ---
+namespace {
+// Categorical slots 1–3 of the dataviz reference palette, dark steps (validated all-pairs on dark)
+constexpr Color kSeriesSp = {0x33, 0x8c, 0xed, 255};  // blue
+constexpr Color kSeriesSm = {0xe7, 0x66, 0x24, 255};  // orange
+constexpr Color kSeriesR = {0x00, 0xa8, 0x88, 255};   // aqua
+
+// Polyline of one series over [t0, t1] into rect r, value range [lo, hi]. Skips samples after t1.
+template <class Get>
+void StripLine(const std::vector<StripSample>& v, double t0, double t1, double lo, double hi, Rectangle r,
+               Color c, Get get) {
+    Vector2 prev = {0, 0};
+    bool have = false;
+    for (const StripSample& s : v) {
+        if (s.t < t0) continue;
+        if (s.t > t1) break;
+        const float px = r.x + (float)((s.t - t0) / (t1 - t0)) * r.width;
+        const double f = std::clamp((get(s) - lo) / (hi - lo), 0.0, 1.0);
+        const Vector2 p = {px, r.y + (float)(1 - f) * r.height};
+        if (have) DrawLineEx(prev, p, Px(1.6f), c);
+        prev = p;
+        have = true;
+    }
+}
+}  // namespace
+
+void UiStripChart(Rectangle canvas, const std::vector<StripSample>& v, double tNow) {
+    const Font& m = F.mono11;
+    const float W = Px(model::kStripW), H = Px(model::kStripH), margin = Px(16);
+    const Rectangle box = {canvas.x + canvas.width - margin - W, canvas.y + canvas.height - margin - H, W, H};
+    DrawRectangleRec(box, Fade(pal::panel, 0.92f));
+    DrawRectangleLinesEx(box, 1, pal::line);
+    const double t1 = std::max(tNow, model::kStripWindow), t0 = t1 - model::kStripWindow;
+    const float padL = TextW(m, "-0.00") + Px(10), padR = Px(40), lh = m.baseSize;
+    const StripSample* last = nullptr;
+    for (const StripSample& s : v) { if (s.t > tNow) break; last = &s; }
+
+    // Top: S+, S−, R on a fixed 0–1 axis, legend in the title row, current values as direct labels
+    float y = box.y + Px(6);
+    Text(m, "order parameters", box.x + Px(8), y, pal::muted);
+    {
+        const char* names[3] = {"S+", "S−", "R"};
+        const Color cols[3] = {kSeriesSp, kSeriesSm, kSeriesR};
+        float lx = box.x + box.width - Px(8);
+        for (int k = 2; k >= 0; k--) {
+            lx -= TextW(m, names[k]);
+            Text(m, names[k], lx, y, pal::fg);
+            lx -= Px(14);
+            DrawLineEx({lx, y + lh / 2}, {lx + Px(10), y + lh / 2}, Px(2), cols[k]);
+            lx -= Px(10);
+        }
+    }
+    y += lh + Px(8);
+    const Rectangle top = {box.x + padL, y, box.width - padL - padR, Px(110)};
+    for (double g : {0.0, 0.5, 1.0}) {
+        const float gy = top.y + (float)(1 - g) * top.height;
+        DrawLineEx({top.x, gy}, {top.x + top.width, gy}, 1, Fade(pal::line, g == 0.0 ? 1.f : 0.6f));
+        const char* lab = TextFormat("%.1f", g);
+        Text(m, lab, top.x - Px(6) - TextW(m, lab), gy - lh / 2, pal::muted);
+    }
+    StripLine(v, t0, tNow, 0, 1, top, kSeriesR, [](const StripSample& s) { return (double)s.R; });
+    StripLine(v, t0, tNow, 0, 1, top, kSeriesSm, [](const StripSample& s) { return (double)s.Sm; });
+    StripLine(v, t0, tNow, 0, 1, top, kSeriesSp, [](const StripSample& s) { return (double)s.Sp; });
+    if (last) {  // values at the right edge, nudged apart so they don't overlap
+        struct L { float y; const char* s; };
+        L ls[3] = {{(float)last->Sp, TextFormat("%.2f", last->Sp)}, {(float)last->Sm, TextFormat("%.2f", last->Sm)},
+                   {(float)last->R, TextFormat("%.2f", last->R)}};
+        for (L& l : ls) l.y = top.y + (1 - std::clamp(l.y, 0.f, 1.f)) * top.height - lh / 2;
+        std::sort(std::begin(ls), std::end(ls), [](const L& a, const L& b) { return a.y < b.y; });
+        for (int k = 1; k < 3; k++) ls[k].y = std::max(ls[k].y, ls[k - 1].y + lh);
+        const float lx = top.x + top.width + Px(6);
+        for (const L& l : ls) Text(m, l.s, lx, l.y, pal::fg);
+    }
+
+    // Bottom: Ω = L / I, its own symmetric axis
+    y = top.y + top.height + Px(12);
+    Text(m, "Ω = L / I", box.x + Px(8), y, pal::muted);
+    y += lh + Px(6);
+    const Rectangle bot = {top.x, y, top.width, box.y + box.height - Px(8) - lh - y};
+    double om = 1e-3;
+    for (const StripSample& s : v)
+        if (s.t >= t0 && s.t <= tNow) om = std::max(om, (double)std::fabs(s.Om));
+    om = std::pow(10.0, std::ceil(std::log10(om * 1.05)) - 1) * std::ceil(om * 1.05 / std::pow(10.0, std::ceil(std::log10(om * 1.05)) - 1));
+    for (int k = -1; k <= 1; k++) {
+        const float gy = bot.y + bot.height * (1 - (k + 1) / 2.f);
+        DrawLineEx({bot.x, gy}, {bot.x + bot.width, gy}, 1, Fade(pal::line, k == 0 ? 1.f : 0.6f));
+        const char* lab = k == 0 ? "0" : TextFormat("%+.2g", k * om);
+        Text(m, lab, bot.x - Px(6) - TextW(m, lab), gy - lh / 2, pal::muted);
+    }
+    StripLine(v, t0, tNow, -om, om, bot, pal::fg, [](const StripSample& s) { return (double)s.Om; });
+    if (last) Text(m, TextFormat("%+.3f", last->Om), bot.x + bot.width + Px(6),
+                   bot.y + (float)(1 - std::clamp((last->Om + om) / (2 * om), 0.0, 1.0)) * bot.height - lh / 2, pal::fg);
+    // time axis
+    const char* tl = TextFormat("t %.0f", t0), *tr = TextFormat("%.0f", t1);
+    Text(m, tl, bot.x, box.y + box.height - Px(6) - lh, pal::muted);
+    Text(m, tr, bot.x + bot.width - TextW(m, tr), box.y + box.height - Px(6) - lh, pal::muted);
 }
 
 Rectangle UiPhasePlotFrame(Rectangle canvas) {

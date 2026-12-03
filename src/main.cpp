@@ -61,6 +61,7 @@ struct Args {
     double torque = 0.0;          // torque drive τ: initial GUI value and the sweep's
     double dt = model::kDt;       // time step: initial GUI value and the sweep's
     bool phasePlot = false;       // dev: start with the (φ, θ) inset on
+    bool strip = false;           // dev: start with the strip chart on
     bool frameOn = false;         // --corotate: start in the co-rotating frame
     std::string csv;
 };
@@ -118,6 +119,7 @@ Args ParseArgs(int argc, char** argv) {
         else if (!std::strcmp(s, "--torque"))
             a.torque = std::clamp(std::atof(next()), -model::kTorqueMax, model::kTorqueMax);
         else if (!std::strcmp(s, "--phase-plot")) a.phasePlot = true;
+        else if (!std::strcmp(s, "--strip")) a.strip = true;
         else if (!std::strcmp(s, "--corotate")) a.frameOn = true;
         else if (!std::strcmp(s, "--steps")) a.sweepSteps = std::atoi(next());
         else if (!std::strcmp(s, "--adiabatic")) a.sweepAdiabatic = true;
@@ -139,7 +141,7 @@ Args ParseArgs(int argc, char** argv) {
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
                         "  --ui-scale S      text/panel scale (default: the monitor's DPI scale, e.g. 1.25)\n"
-                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F] [--phase-plot] [--corotate]\n");
+                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F] [--phase-plot] [--strip] [--corotate]\n");
             std::exit(0);
         }
     }
@@ -787,6 +789,7 @@ int main(int argc, char** argv) {
     ui.P.dt = args.dt;
     ui.P.dtOn = args.dt != model::kDt;
     ui.phasePlot = args.phasePlot;
+    ui.strip = args.strip;
     ui.frameOn = args.frameOn;
     if (args.n > 0) ui.P.N = std::clamp(args.n, model::kNMin, ui.nMax);
     double camX = 0, camY = 0;
@@ -796,6 +799,7 @@ int main(int argc, char** argv) {
     std::vector<double> histAngle;  // α per history slot
     std::vector<double> histTime;   // model time per history slot (dt can change mid-run)
     double simTime = 0;             // model time since the last (re)initialization
+    std::vector<StripSample> strip; // strip-chart samples, oldest first (window: model::kStripWindow)
     double omegaNow = 0;            // swarm's mean angular velocity, last measured
     bool omegaValid = false;
 
@@ -832,6 +836,7 @@ int main(int argc, char** argv) {
         histAngle.assign(cap, 0.0);
         histTime.assign(cap, 0.0);
         simTime = 0;
+        strip.clear();
         simSteps = 0;
         histPos = 0;
         saveSnapshot();
@@ -861,6 +866,7 @@ int main(int argc, char** argv) {
     double zoom = std::clamp(args.zoom, model::kZoomMin, model::kZoomMax);  // view zoom, about the canvas center
     long frame = 0;
     GpuStats gpuStats;  // COM + order parameters from reduce.comp, 1–2 frames old
+    bool gpuStatsSeen = false;
     int lastSteps = 0;
     double cpuStepMs = 0;
     long perfSteps = 0, perfFrames = 0;  // HUD performance window (since the last HUD refresh)
@@ -915,6 +921,7 @@ int main(int argc, char** argv) {
         if (keys && IsKeyPressed(KEY_BACKSPACE)) init();
         if (keys && IsKeyPressed(KEY_G)) ui.trails = !ui.trails;
         if (keys && IsKeyPressed(KEY_V)) ui.phasePlot = !ui.phasePlot;  // (φ, θ) inset
+        if (keys && IsKeyPressed(KEY_C)) ui.strip = !ui.strip;          // order-parameter strip chart
         if ((keys && IsKeyPressed(KEY_P)) || frame == args.screenshotAt) screenshotPending = true;  // captured below, without the cursor
         // Parameter stepping, one slider step per press, repeating while held:
         // Q/W J+/−, E/R K+/−, T/Y σ+/−
@@ -946,7 +953,7 @@ int main(int argc, char** argv) {
         {
             double mx = camX, my = camY;
             if (!useGpu) sim.centerOfMass(mx, my);
-            else if (gpu.Stats(gpuStats)) { mx = gpuStats.comX; my = gpuStats.comY; }
+            else if (gpu.Stats(gpuStats)) { mx = gpuStats.comX; my = gpuStats.comY; gpuStatsSeen = true; }
             camX += (mx - camX) * model::kCamFollow;
             camY += (my - camY) * model::kCamFollow;
             const RotationStats rs = useGpu ? gpuStats.rot : sim.rotation();
@@ -970,6 +977,7 @@ int main(int argc, char** argv) {
             if (histPos > 0) {  // resuming from an earlier point: its old future is discarded
                 frameAngle = viewAngle();
                 simTime = histTime[hist.SlotBack(histPos)];
+                while (!strip.empty() && strip.back().t > simTime) strip.pop_back();  // that future is gone
                 hist.DropNewest(histPos);
                 simSteps = hist.StepBack(0);
                 histPos = 0;
@@ -1001,6 +1009,13 @@ int main(int argc, char** argv) {
             if (lastSteps > 0) {
                 simSteps += lastSteps;
                 saveSnapshot();
+                // Strip chart sample (GPU stats are 1–2 frames old: a fraction of a time unit)
+                OrderParams o;
+                bool ok = true;
+                if (!useGpu) o = sim.orderParams();
+                else { ok = gpuStatsSeen; o = gpuStats.op; }
+                if (ok) strip.push_back({simTime, (float)o.Splus, (float)o.Sminus, (float)o.R, (float)omegaNow});
+                while (!strip.empty() && strip.front().t < simTime - model::kStripWindow) strip.erase(strip.begin());
             }
         }
         if (!ui.frameOn) frameAngle = 0;  // switching the frame on starts from the lab orientation
@@ -1117,6 +1132,10 @@ int main(int argc, char** argv) {
         hud.frameOmega = omegaNow;
         if (GetTime() < toastUntil) UiToast({0, 0, (float)W, (float)H}, toast.c_str());
         UiHud({0, 0, (float)W, (float)H}, hud);
+        if (ui.strip) {
+            const double shown = histPos > 0 ? histTime[hist.SlotBack(histPos)] : simTime;
+            UiStripChart({0, 0, (float)W, (float)H}, strip, shown);
+        }
         UiMenu({0, 0, (float)W, (float)H}, ui, omegaNow, omegaValid);  // after the canvas overlays: on top
 
         ui.histCount = hist.Count();
