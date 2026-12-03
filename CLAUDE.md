@@ -142,6 +142,15 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
 - GPU: `step.comp` sums Σx_j in its tile loop (only when τ ≠ 0), same order in every invocation, so split steps
   stay bit-identical. `--validate` checks 1 step vs the CPU, L_net against the formula, and the split path.
 
+## Time step dt (addition, user request: opt-in, 0.05 = the reference)
+
+- Menu → Model → "Time step dt" (0.005–0.1, step 0.005); unchecked = 0.05. Model time per frame stays 5·Speed·0.05,
+  so a smaller dt takes more steps per frame (same 12 ms budget, the sim slows if it runs out). History stores model
+  time per slot (`histTime` in main.cpp), so rewind times stay right across dt changes. HUD shows dt when ≠ 0.05.
+  Saved sets: optional 10th field. `--dt D` sets the GUI start value and the sweeps' (sweep `--steps` count at
+  dt 0.05 and scale to keep the same model time). `--validate` checks 1 step at dt 0.02 vs the CPU.
+- Result: J = 5, K = −1.5 (S− ≈ 0.88, L_abs ≈ 33) is unchanged at dt 0.025 and 0.0125, so it is physical.
+
 ## Co-rotating frame (addition, user request: view only, the dynamics are unchanged)
 
 - "Co-rotating frame" in the Menu dropdown: the view turns about the COM at the swarm's mean angular velocity
@@ -182,8 +191,9 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   (`GetWindowScaleDPI`, e.g. 1.25 at 125%), as a browser would render the reference; `--ui-scale S`
   overrides it. Fonts are re-rasterized at the scaled size (crisp). The default window size grows by the
   same factor (max 90% of the monitor). Dots and the canvas are not scaled.
-  **Menu (addition, user request):** a "Menu ▾" button at the top-left of the canvas opens a dropdown with
-  checkable Phase noise η, Torque τ, Co-rotating frame and Custom J, K ranges (`UiMenu`). It stays open while
+  **Menu (addition, user request):** a "Menu ▾" button at the top-left of the canvas opens a dropdown with tabs
+  (`UiMenu`): *Model* (Phase noise η, Torque τ, Time step dt: checked = on with its slider), *View* (Co-rotating
+  frame) and *Experiment* (Custom J, K ranges). It stays open while
   the canvas is used (closes with the button or Esc); the canvas pointer ignores it (`UiMenuRect`).
   Panel groups: States (preset grid) · Coupling (J, K, σ) · Cursor (strength, radius) ·
   Simulation (N, Speed, History, Pause/Reset/Trails/Phase plot) · equation/citation footer.

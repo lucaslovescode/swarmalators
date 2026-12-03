@@ -353,6 +353,7 @@ void IncludeInRanges(const model::Params& P) {
 }
 constexpr Range kRangeS = {0, 2, 0.01};
 constexpr Range kRangeEta = {0, model::kEtaMax, model::kEtaStep};  // addition: phase noise
+constexpr Range kRangeDt = {model::kDtMin, model::kDtMax, model::kDtStep};  // addition: time step
 constexpr Range kRangeTorque = {-model::kTorqueMax, model::kTorqueMax, model::kTorqueStep};  // addition: torque
 
 // History scrub slider: left = oldest snapshot, right = live. Sets act.scrubTo / act.scrubbing.
@@ -490,6 +491,7 @@ void SavedGroup(float x, float& y, float w, UiState& s, UiActions& act) {
             if ((int)P.N != 400) name += TextFormat("  N %d", (int)P.N);
             if (P.EtaEff() > 0) name += TextFormat("  η %.3f", P.EtaEff());
             if (P.TorqueEff() != 0) name += TextFormat("  τ %+.2f", P.TorqueEff());
+            if (P.DtEff() != model::kDt) name += TextFormat("  dt %.3f", P.DtEff());
         }
         bool replaced = false;
         for (auto& e : s.saved)
@@ -820,6 +822,10 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         full.push_back({"  frame Ω ", m, pal::muted});
         full.push_back({TextFormat("%+.3f", h.frameOmega), m, pal::fg});
     }
+    if (h.dt != model::kDt) {
+        full.push_back({"  dt ", m, pal::muted});
+        full.push_back({TextFormat("%.3f", h.dt), m, pal::fg});
+    }
     if (h.eta > 0) {
         full.push_back({"  η ", m, pal::muted});
         full.push_back({TextFormat("%.3f", h.eta), m, pal::fg});
@@ -870,6 +876,7 @@ constexpr float kMenuW = 280;       // dropdown width
 constexpr float kMenuPad = 12;
 constexpr float kMenuItemGap = 12;
 bool gMenuOpen = false;
+int gMenuTab = 0;                   // 0 Model, 1 View, 2 Experiment
 float gMenuH = 0;                   // dropdown height measured last frame
 Rectangle gMenuBlock = {0, 0, 0, 0};  // button + open dropdown: the canvas pointer ignores it (last frame)
 
@@ -895,7 +902,7 @@ bool CheckRow(float x, float& y, const char* label, bool& on) {
 Rectangle UiMenuRect() { return gMenuBlock; }
 
 bool UiMenuActive(const UiState& s) {
-    return s.P.etaOn || s.P.torqueOn || s.frameOn || gCustomRanges;
+    return s.P.etaOn || s.P.torqueOn || s.P.dtOn || s.frameOn || gCustomRanges;
 }
 
 void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaValid) {
@@ -922,36 +929,51 @@ void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaVali
     const float x = drop.x + pad;
     float y = drop.y + pad;
 
-    // Phase noise η (model change, 0 = the reference model); unchecking turns it off and hides it
-    if (P.etaOn) SliderCtrl(x, y, w, "Phase noise η", P.eta, kRangeEta.mn, kRangeEta.mx, kRangeEta.step, 3, true, &P.etaOn);
-    else CheckRow(x, y, "Phase noise η", P.etaOn);
-    y += Px(kMenuItemGap);
-    // Torque τ about the COM (model change)
-    if (P.torqueOn)
-        SliderCtrl(x, y, w, "Torque τ", P.torque, kRangeTorque.mn, kRangeTorque.mx, kRangeTorque.step, 2, true,
-                   &P.torqueOn);
-    else CheckRow(x, y, "Torque τ", P.torqueOn);
-    y += Px(kMenuItemGap);
-    // Co-rotating frame (view only): turns with the swarm's mean angular velocity Ω = L / I
-    CheckRow(x, y, "Co-rotating frame", s.frameOn);
-    if (s.frameOn) {
-        y += Px(kCtrlGap);
-        const char* o = frameOmegaValid ? TextFormat("Ω = L / I = %+.4f", frameOmega) : "Ω = L / I = –";
-        Text(F.mono12, o, x + Px(18), y, pal::muted);
-        y += F.mono12.baseSize;
+    // Tabs: Model (changes the dynamics) · View · Experiment
+    {
+        const char* names[3] = {"Model", "View", "Experiment"};
+        const float tw = (w - 2 * Px(kBtnGap)) / 3, th = Px(26);
+        for (int k = 0; k < 3; k++)
+            if (Button({x + k * (tw + Px(kBtnGap)), y, tw, th}, names[k], gMenuTab == k, TEXT_ALIGN_CENTER)) {
+                gMenuTab = k;
+                for (BoundBox& b : gBound) b.edit = false;
+            }
+        y += th + Px(kMenuItemGap);
     }
-    y += Px(kMenuItemGap);
-    // Custom J / K slider bounds; off = the reference's
-    if (CheckRow(x, y, "Custom J, K ranges", gCustomRanges)) {
-        for (BoundBox& b : gBound) b.edit = false;
-        if (!gCustomRanges) {  // back to the reference bounds: bring J, K inside them
-            P.J = std::clamp(P.J, kRefRangeJ.mn, kRefRangeJ.mx);
-            P.K = std::clamp(P.K, kRefRangeK.mn, kRefRangeK.mx);
+    if (gMenuTab == 0) {
+        // Each checked item is on and shows its slider; unchecking turns it off (0 / the reference) and hides it.
+        if (P.etaOn) SliderCtrl(x, y, w, "Phase noise η", P.eta, kRangeEta.mn, kRangeEta.mx, kRangeEta.step, 3, true, &P.etaOn);
+        else CheckRow(x, y, "Phase noise η", P.etaOn);
+        y += Px(kMenuItemGap);
+        if (P.torqueOn)
+            SliderCtrl(x, y, w, "Torque τ", P.torque, kRangeTorque.mn, kRangeTorque.mx, kRangeTorque.step, 2, true,
+                       &P.torqueOn);
+        else CheckRow(x, y, "Torque τ", P.torqueOn);
+        y += Px(kMenuItemGap);
+        if (P.dtOn) SliderCtrl(x, y, w, "Time step dt", P.dt, kRangeDt.mn, kRangeDt.mx, kRangeDt.step, 3, true, &P.dtOn);
+        else CheckRow(x, y, "Time step dt (0.05)", P.dtOn);
+    } else if (gMenuTab == 1) {
+        // Co-rotating frame (view only): turns with the swarm's mean angular velocity Ω = L / I
+        CheckRow(x, y, "Co-rotating frame", s.frameOn);
+        if (s.frameOn) {
+            y += Px(kCtrlGap);
+            const char* o = frameOmegaValid ? TextFormat("Ω = L / I = %+.4f", frameOmega) : "Ω = L / I = –";
+            Text(F.mono12, o, x + Px(18), y, pal::muted);
+            y += F.mono12.baseSize;
         }
-    }
-    if (gCustomRanges) {
-        y += Px(kCtrlGap) * 2;
-        RangesEditor(x, y, w, P);
+    } else {
+        // Custom J / K slider bounds; off = the reference's
+        if (CheckRow(x, y, "Custom J, K ranges", gCustomRanges)) {
+            for (BoundBox& b : gBound) b.edit = false;
+            if (!gCustomRanges) {  // back to the reference bounds: bring J, K inside them
+                P.J = std::clamp(P.J, kRefRangeJ.mn, kRefRangeJ.mx);
+                P.K = std::clamp(P.K, kRefRangeK.mn, kRefRangeK.mx);
+            }
+        }
+        if (gCustomRanges) {
+            y += Px(kCtrlGap) * 2;
+            RangesEditor(x, y, w, P);
+        }
     }
     y += pad;
     gMenuH = y - drop.y;

@@ -59,6 +59,7 @@ struct Args {
     double sweepJFrom = -1.0, sweepJTo = 1.0, sweepJStep = 0.1;
     double eta = 0.0;             // phase noise: initial GUI value and the sweep's
     double torque = 0.0;          // torque drive τ: initial GUI value and the sweep's
+    double dt = model::kDt;       // time step: initial GUI value and the sweep's
     bool phasePlot = false;       // dev: start with the (φ, θ) inset on
     bool frameOn = false;         // --corotate: start in the co-rotating frame
     std::string csv;
@@ -113,6 +114,7 @@ Args ParseArgs(int argc, char** argv) {
             if (got == 3) a.sweepJStep = std::fabs(d);
         }
         else if (!std::strcmp(s, "--eta")) a.eta = std::clamp(std::atof(next()), 0.0, model::kEtaMax);
+        else if (!std::strcmp(s, "--dt")) a.dt = std::clamp(std::atof(next()), model::kDtMin, model::kDtMax);
         else if (!std::strcmp(s, "--torque"))
             a.torque = std::clamp(std::atof(next()), -model::kTorqueMax, model::kTorqueMax);
         else if (!std::strcmp(s, "--phase-plot")) a.phasePlot = true;
@@ -131,6 +133,8 @@ Args ParseArgs(int argc, char** argv) {
                         "                    the state over from the previous K), --csv file\n"
                         "  --sweep-J FROM:TO[:STEP]  with or without --sweep-K: sweep the (J, K) grid instead\n"
                         "  --eta E           phase noise (0 = the reference model): GUI start value, and the sweeps'\n"
+                        "  --dt D            time step (default 0.05, the reference's): GUI start value, and the sweeps'\n"
+                        "                    (sweep --steps count at dt 0.05; they scale to keep the same model time)\n"
                         "  --torque T        torque drive about the COM (0 = the reference model): GUI start value, and the sweeps'\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
@@ -212,7 +216,7 @@ struct SweepRow {
 
 // Run one (J, K) for `steps` steps from the sim's current state, averaging over the last 20%
 // (sampled every 10 steps, like --sanity).
-SweepRow SweepOne(SimCPU& sim, double J, double K, double eta, double torque, int steps) {
+SweepRow SweepOne(SimCPU& sim, double J, double K, double eta, double torque, double dt, int steps) {
     const model::Params def;
     const CursorInput noCursor;
     const int avgOver = std::max(1, steps / 5);
@@ -221,7 +225,7 @@ SweepRow SweepOne(SimCPU& sim, double J, double K, double eta, double torque, in
     row.K = K;
     int samples = 0;
     for (int s = 0; s < steps; s++) {
-        sim.step(model::kDt, J, K, def.F, def.R, noCursor, eta, torque);
+        sim.step(dt, J, K, def.F, def.R, noCursor, eta, torque);
         if (s >= steps - avgOver && (s % 10 == 0 || s == steps - 1)) {
             const OrderParams o = sim.orderParams();
             const RotationStats r = sim.rotation();
@@ -252,7 +256,8 @@ std::vector<double> SweepValues(double from, double to, double step) {
 int RunSweep(const Args& args) {
     const model::Params def;
     const int N = args.n > 0 ? std::clamp(args.n, model::kNMin, model::kNMaxGpu) : (int)def.N;
-    const int steps = std::max(10, args.sweepSteps);
+    // --steps counts steps at the reference dt; a different dt keeps the same model time
+    const int steps = std::max(10, (int)std::lround(args.sweepSteps * model::kDt / args.dt));
     const std::vector<double> Ks = SweepValues(args.sweepFrom, args.sweepTo, args.sweepStep);
     const std::vector<double> Js = args.sweepGrid ? SweepValues(args.sweepJFrom, args.sweepJTo, args.sweepJStep)
                                                   : std::vector<double>{args.sweepJ};
@@ -264,8 +269,8 @@ int RunSweep(const Args& args) {
                     Ks.front(), Ks.back(), Ks.size());
     else
         std::printf("K sweep: J=%.3f", args.sweepJ);
-    std::printf(", N=%d, sigma=0, eta=%g, torque=%g, dt=%.2f, %d steps per point (t=%.0f), seed=%llu, %s\n", N, args.eta,
-                args.torque, model::kDt, steps, steps * model::kDt, (unsigned long long)args.seed,
+    std::printf(", N=%d, sigma=0, eta=%g, torque=%g, dt=%g, %d steps per point (t=%.0f), seed=%llu, %s\n", N, args.eta,
+                args.torque, args.dt, steps, steps * args.dt, (unsigned long long)args.seed,
                 args.sweepAdiabatic ? "adiabatic (state carried from the previous K)"
                                     : "fresh start per point (same initial state)");
     std::printf("Averages over the last %d steps. L_abs = mean |l_i|, l_i = (x_i - COM) x (v_i - mean v);\n"
@@ -283,13 +288,13 @@ int RunSweep(const Args& args) {
                 SimCPU sim(args.seed);
                 sim.init(N, 0.0);
                 for (size_t k = 0; k < Ks.size(); k++) {
-                    rows[it * Ks.size() + k] = SweepOne(sim, Js[it], Ks[k], args.eta, args.torque, steps);
+                    rows[it * Ks.size() + k] = SweepOne(sim, Js[it], Ks[k], args.eta, args.torque, args.dt, steps);
                     std::fprintf(stderr, "\r%zu / %zu", ++done, total);
                 }
             } else {
                 SimCPU sim(args.seed);  // the same initial state for every point
                 sim.init(N, 0.0);
-                rows[it] = SweepOne(sim, Js[it / Ks.size()], Ks[it % Ks.size()], args.eta, args.torque, steps);
+                rows[it] = SweepOne(sim, Js[it / Ks.size()], Ks[it % Ks.size()], args.eta, args.torque, args.dt, steps);
                 std::fprintf(stderr, "\r%zu / %zu", ++done, total);
             }
         }
@@ -557,6 +562,24 @@ int RunValidate(const Args& args) {
     }
     allOk = allOk && torqueOk;
 
+    // Time step: one step at a non-reference dt, CPU vs GPU from the same float state.
+    bool dtOk = true;
+    {
+        const double dt = 0.02;
+        SimCPU cpu(args.seed + 31);
+        cpu.init(1000, 0.3);
+        cpu.quantizeToFloat();
+        gpu.Upload(cpu);
+        cpu.step(dt, 1.0, -0.5, def.F, def.R, CursorInput{});
+        gpu.Step(1, dt, 1.0, -0.5, def.F, def.R, CursorInput{});
+        std::vector<float> g;
+        gpu.Readback(g);
+        const MaxErr e = Compare(g, cpu);
+        dtOk = e.x < kOneStepTol && e.th < kOneStepTol;
+        std::printf("dt=%.2f, N=1000, 1 step: max err %.1e  %s\n", dt, std::max(e.x, e.th), dtOk ? "PASS" : "FAIL");
+    }
+    allOk = allOk && dtOk;
+
     // Rewind snapshots: restore must be exact, and re-running from a restored state must
     // reproduce the original trajectory bit for bit (same state + params -> same result).
     bool rewindOk = true;
@@ -761,6 +784,8 @@ int main(int argc, char** argv) {
     ui.P.etaOn = args.eta > 0;
     ui.P.torque = args.torque;
     ui.P.torqueOn = args.torque != 0;
+    ui.P.dt = args.dt;
+    ui.P.dtOn = args.dt != model::kDt;
     ui.phasePlot = args.phasePlot;
     ui.frameOn = args.frameOn;
     if (args.n > 0) ui.P.N = std::clamp(args.n, model::kNMin, ui.nMax);
@@ -769,6 +794,8 @@ int main(int argc, char** argv) {
     // in model time (frozen while paused). Each snapshot keeps its α, so rewinding shows it as it was.
     double frameAngle = 0;
     std::vector<double> histAngle;  // α per history slot
+    std::vector<double> histTime;   // model time per history slot (dt can change mid-run)
+    double simTime = 0;             // model time since the last (re)initialization
     double omegaNow = 0;            // swarm's mean angular velocity, last measured
     bool omegaValid = false;
 
@@ -782,6 +809,7 @@ int main(int argc, char** argv) {
         const int slot = hist.Push(simSteps);
         if (slot < 0) return;
         histAngle[slot] = frameAngle;
+        histTime[slot] = simTime;
         if (useGpu) gpu.SaveSnapshot(slot);
         else sim.getState(&cpuHist[(size_t)slot * 4 * sim.N()]);
     };
@@ -802,6 +830,8 @@ int main(int argc, char** argv) {
         }
         hist.Reset(cap);
         histAngle.assign(cap, 0.0);
+        histTime.assign(cap, 0.0);
+        simTime = 0;
         simSteps = 0;
         histPos = 0;
         saveSnapshot();
@@ -939,31 +969,35 @@ int main(int argc, char** argv) {
         if (!ui.paused && !reviewing) {
             if (histPos > 0) {  // resuming from an earlier point: its old future is discarded
                 frameAngle = viewAngle();
+                simTime = histTime[hist.SlotBack(histPos)];
                 hist.DropNewest(histPos);
                 simSteps = hist.StepBack(0);
                 histPos = 0;
             }
-            const int want = std::max(1, (int)std::lround(model::kStepsPerSpeed * ui.P.V));
+            // Same model time per frame as the reference (5·Speed steps of 0.05) at any dt
+            const double dt = ui.P.DtEff();
+            const int want = std::max(1, (int)std::lround(model::kStepsPerSpeed * ui.P.V * model::kDt / dt));
             if (useGpu) {
                 // The reference's 12 ms compute budget, measured with GPU timer queries. At large N
                 // that buys less than one step per frame; the step is then split across frames
                 // (adaptive substeps) so the frame rate holds while the simulation slows down.
                 gpu.SetPhaseNoise(ui.P.EtaEff());
                 gpu.SetTorque(ui.P.TorqueEff());
-                lastSteps = gpu.Advance(want, model::kStepBudgetMs, model::kDt, ui.P.J, ui.P.K, ui.P.F,
+                lastSteps = gpu.Advance(want, model::kStepBudgetMs, dt, ui.P.J, ui.P.K, ui.P.F,
                                         ui.P.R, cursor);
             } else {
                 const double t0 = NowMs();
                 lastSteps = 0;
                 for (int k = 0; k < want; k++) {
-                    sim.step(model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor, ui.P.EtaEff(), ui.P.TorqueEff());
+                    sim.step(dt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor, ui.P.EtaEff(), ui.P.TorqueEff());
                     lastSteps++;
                     if (NowMs() - t0 > model::kStepBudgetMs) break;
                 }
                 cpuStepMs = (NowMs() - t0) / lastSteps;
             }
             perfSteps += lastSteps;
-            if (ui.frameOn) frameAngle = std::remainder(frameAngle + omegaNow * model::kDt * lastSteps, kTau);
+            if (ui.frameOn) frameAngle = std::remainder(frameAngle + omegaNow * dt * lastSteps, kTau);
+            simTime += dt * lastSteps;
             if (lastSteps > 0) {
                 simSteps += lastSteps;
                 saveSnapshot();
@@ -1078,6 +1112,7 @@ int main(int argc, char** argv) {
         hud.zoom = zoom;
         hud.eta = ui.P.EtaEff();
         hud.torque = ui.P.TorqueEff();
+        hud.dt = ui.P.DtEff();
         hud.frameOn = ui.frameOn;
         hud.frameOmega = omegaNow;
         if (GetTime() < toastUntil) UiToast({0, 0, (float)W, (float)H}, toast.c_str());
@@ -1086,7 +1121,7 @@ int main(int argc, char** argv) {
 
         ui.histCount = hist.Count();
         ui.histPos = histPos;
-        ui.histBack = hist.Count() > 0 ? (hist.StepBack(0) - hist.StepBack(histPos)) * model::kDt : 0.0;
+        ui.histBack = hist.Count() > 0 ? histTime[hist.SlotBack(0)] - histTime[hist.SlotBack(histPos)] : 0.0;
         const UiActions act = UiPanel({(float)W, 0, (float)panelW, (float)GetScreenHeight()}, ui);
         EndDrawing();
 

@@ -77,6 +77,13 @@ constexpr double kTorqueMax = 1.0;
 constexpr double kTorqueStep = 0.01;
 constexpr double kTorqueCore = 0.2;  // c: vortex core radius, world units
 
+// --- time step dt (addition, user request): opt-in, kDt (the reference's) by default ---
+// For checking that a pattern is physics and not forward-Euler error (large J or K). Model time per frame
+// stays 5·Speed·kDt, so a smaller dt takes more steps per frame (within the 12 ms budget).
+constexpr double kDtMin = 0.005;
+constexpr double kDtMax = 0.1;
+constexpr double kDtStep = 0.005;
+
 // --- J / K slider bounds (addition, user request): editable in the panel, up to ±this ---
 // Large J or K make the forward-Euler step with dt = 0.05 coarse (|J|·dt, |K|·dt·⟨1/r⟩ per step).
 constexpr double kCouplingBoundMax = 10.0;
@@ -102,6 +109,9 @@ struct Params {
     bool torqueOn = false;
     double EtaEff() const { return etaOn ? eta : 0.0; }
     double TorqueEff() const { return torqueOn ? torque : 0.0; }
+    double dt = kDt;   // time step (addition, user request; see kDtMin)
+    bool dtOn = false;
+    double DtEff() const { return dtOn ? dt : kDt; }
 };
 
 struct Preset { const char* name; double J, K; };
