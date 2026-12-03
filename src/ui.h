@@ -80,6 +80,8 @@ struct HudValues {
     double torque = 0;   // torque drive τ; when != 0 the HUD shows L and τ
     double dt = model::kDt;  // shown when not the reference's
     double v0 = 0, omega0 = 0;  // chiral particles, shown when ≠ 0
+    bool species = false, nonReciprocal = false;  // two species: R per species, segregation
+    double RA = 0, RB = 0, seg = 0;
     bool frameOn = false;  // co-rotating frame: shows its Ω
     double frameOmega = 0;
     // performance line (Phase 4), refreshed with the rest

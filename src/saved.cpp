@@ -5,7 +5,7 @@
 #include <cstdlib>
 
 namespace {
-const char* kHeader = "# Swarmalator Field saved parameters: name<TAB>J K sigma F R N speed eta torque dt v0 omega0";
+const char* kHeader = "# Swarmalator Field saved parameters: name<TAB>J K sigma F R N speed eta torque dt v0 omega0 species fracB JAA JAB JBA JBB KAA KAB KBA KBB";
 }
 
 std::vector<SavedParams> LoadSavedParams(const std::string& path) {
@@ -21,9 +21,10 @@ std::vector<SavedParams> LoadSavedParams(const std::string& path) {
         if (tab == 0 || tab == std::string::npos) continue;
         SavedParams e;
         e.name = s.substr(0, tab).substr(0, kSavedNameMax);
-        // J K σ F R N speed, then optional fields older files don't have: η, τ, dt, v0, ω0
-        constexpr int kRequired = 7, kMax = 12;
-        double v[kMax] = {0, 0, 0, 0, 0, 0, 0, 0, 0, model::kDt, 0, 0};
+        // J K σ F R N speed, then optional fields older files don't have: η, τ, dt, v0, ω0, two species
+        // (on, fraction of B, J matrix, K matrix)
+        constexpr int kRequired = 7, kMax = 22;
+        double v[kMax] = {0, 0, 0, 0, 0, 0, 0, 0, 0, model::kDt, 0, 0, 0, model::kSpeciesFracDefault};
         const char* p = s.c_str() + tab + 1;
         int k = 0;
         for (; k < kMax; k++) {
@@ -45,6 +46,12 @@ std::vector<SavedParams> LoadSavedParams(const std::string& path) {
         e.P.v0On = e.P.v0 != 0;
         e.P.omega0 = std::clamp(v[11], -model::kOmega0Max, model::kOmega0Max);
         e.P.omega0On = e.P.omega0 != 0;
+        e.P.sp.on = v[12] != 0;
+        e.P.fracB = std::clamp(v[13], 0.0, 1.0);
+        for (int m = 0; m < 4; m++) {
+            e.P.sp.J[m] = k > 14 + m ? v[14 + m] : e.P.J;  // missing matrix entries: the plain J, K
+            e.P.sp.K[m] = k > 18 + m ? v[18 + m] : e.P.K;
+        }
         out.push_back(e);
     }
     std::fclose(f);
@@ -59,9 +66,11 @@ bool WriteSavedParams(const std::string& path, const std::vector<SavedParams>& l
     bool ok = std::fprintf(f, "%s\n", kHeader) > 0;
     for (const auto& e : list) {
         const auto& P = e.P;
-        ok = ok && std::fprintf(f, "%s\t%.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g\n",
+        ok = ok && std::fprintf(f, "%s\t%.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g"
+                                " %d %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g\n",
                                 e.name.c_str(), P.J, P.K, P.S, P.F, P.R, P.N, P.V, P.EtaEff(), P.TorqueEff(),
-                                P.DtEff(), P.V0Eff(), P.Omega0Eff()) > 0;
+                                P.DtEff(), P.V0Eff(), P.Omega0Eff(), P.sp.on ? 1 : 0, P.fracB, P.sp.J[0],
+                                P.sp.J[1], P.sp.J[2], P.sp.J[3], P.sp.K[0], P.sp.K[1], P.sp.K[2], P.sp.K[3]) > 0;
     }
     ok = (std::fclose(f) == 0) && ok;
     if (!ok) { std::remove(tmp.c_str()); return false; }

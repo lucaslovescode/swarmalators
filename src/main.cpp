@@ -61,6 +61,8 @@ struct Args {
     double torque = 0.0;          // torque drive τ: initial GUI value and the sweep's
     double dt = model::kDt;       // time step: initial GUI value and the sweep's
     double v0 = 0.0;              // self-propulsion speed: initial GUI value and the sweep's
+    model::SpeciesCouplings sp;   // two species (--species f --Jm a,b,c,d --Km a,b,c,d): GUI start and sweeps
+    double fracB = model::kSpeciesFracDefault;
     double omega0 = 0.0;          // mean natural frequency: initial GUI value and the sweep's
     bool phasePlot = false;       // dev: start with the (φ, θ) inset on
     bool strip = false;           // dev: start with the strip chart on
@@ -123,6 +125,15 @@ Args ParseArgs(int argc, char** argv) {
         else if (!std::strcmp(s, "--v0")) a.v0 = std::clamp(std::atof(next()), -model::kV0Max, model::kV0Max);
         else if (!std::strcmp(s, "--omega0"))
             a.omega0 = std::clamp(std::atof(next()), -model::kOmega0Max, model::kOmega0Max);
+        else if (!std::strcmp(s, "--species")) { a.sp.on = true; a.fracB = std::clamp(std::atof(next()), 0.0, 1.0); }
+        else if (!std::strcmp(s, "--Jm") || !std::strcmp(s, "--Km")) {
+            double* m = s[2] == 'J' ? a.sp.J : a.sp.K;
+            const char* v = next();
+            if (std::sscanf(v, "%lf,%lf,%lf,%lf", &m[0], &m[1], &m[2], &m[3]) != 4) {
+                std::fprintf(stderr, "%s: expected AA,AB,BA,BB (row = receiver), got '%s'\n", s, v);
+                std::exit(2);
+            }
+        }
         else if (!std::strcmp(s, "--dt")) a.dt = std::clamp(std::atof(next()), model::kDtMin, model::kDtMax);
         else if (!std::strcmp(s, "--torque"))
             a.torque = std::clamp(std::atof(next()), -model::kTorqueMax, model::kTorqueMax);
@@ -152,6 +163,8 @@ Args ParseArgs(int argc, char** argv) {
                         "  --v0 V            self-propulsion along each particle's phase (chiral particles)\n"
                         "  --omega0 W        mean natural frequency (matters only with --v0); --sigma S sets the spread\n"
                         "                    (both: GUI start values, and the sweeps')\n"
+                        "  --species F       two species, fraction F of B; --Jm AA,AB,BA,BB and --Km ... set the pair\n"
+                        "                    couplings (row = receiver: AB = A feels B). GUI start values, and the sweeps'\n"
                         "  --torque T        torque drive about the COM (0 = the reference model): GUI start value, and the sweeps'\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
@@ -304,6 +317,8 @@ int RunSweep(const Args& args) {
             if (args.sweepAdiabatic) {
                 SimCPU sim(args.seed);
                 sim.init(N, args.sigma > 0 ? args.sigma : 0.0, args.omega0);
+                sim.setSpecies(args.fracB);
+                sim.setCouplings(args.sp);
                 for (size_t k = 0; k < Ks.size(); k++) {
                     rows[it * Ks.size() + k] = SweepOne(sim, Js[it], Ks[k], args.eta, args.torque, args.dt, args.v0, steps);
                     std::fprintf(stderr, "\r%zu / %zu", ++done, total);
@@ -311,6 +326,8 @@ int RunSweep(const Args& args) {
             } else {
                 SimCPU sim(args.seed);  // the same initial state for every point
                 sim.init(N, args.sigma > 0 ? args.sigma : 0.0, args.omega0);
+                sim.setSpecies(args.fracB);
+                sim.setCouplings(args.sp);
                 rows[it] = SweepOne(sim, Js[it / Ks.size()], Ks[it % Ks.size()], args.eta, args.torque, args.dt, args.v0, steps);
                 std::fprintf(stderr, "\r%zu / %zu", ++done, total);
             }
@@ -660,6 +677,74 @@ int RunValidate(const Args& args) {
     }
     allOk = allOk && chiralOk;
 
+    // Two species. (a) Equal matrices = the one-species model: CPU species-on vs species-off (double rounding
+    // only), GPU species-on vs CPU species-off (1 step). (b) Non-reciprocal couplings: 1 step GPU vs CPU, and split
+    // steps bit-identical. (c) Species stats from reduce.comp vs the CPU.
+    bool speciesOk = true;
+    {
+        const double J = 1.0, K = -0.5;
+        model::SpeciesCouplings eq;
+        eq.on = true;
+        for (int k = 0; k < 4; k++) { eq.J[k] = J; eq.K[k] = K; }
+        model::SpeciesCouplings nr;
+        nr.on = true;
+        const double nrJ[4] = {1.0, 0.5, -0.5, 1.0}, nrK[4] = {0.3, -0.4, 0.2, -0.1};
+        for (int k = 0; k < 4; k++) { nr.J[k] = nrJ[k]; nr.K[k] = nrK[k]; }
+
+        SimCPU init(args.seed + 61);
+        init.init(1000, 0.2);
+        init.setSpecies(0.4);
+        init.quantizeToFloat();
+        SimCPU off = init, on = init;
+        off.step(model::kDt, J, K, def.F, def.R, CursorInput{});
+        on.setCouplings(eq);
+        on.step(model::kDt, J, K, def.F, def.R, CursorInput{});
+        double cpuEq = 0;
+        for (int i = 0; i < 1000; i++)
+            cpuEq = std::max({cpuEq, std::fabs(on.x()[i] - off.x()[i]), std::fabs(on.theta()[i] - off.theta()[i])});
+        std::vector<float> g;
+        gpu.Upload(init);
+        gpu.SetCouplings(eq);
+        gpu.Step(1, model::kDt, J, K, def.F, def.R, CursorInput{});
+        gpu.Readback(g);
+        const MaxErr eEq = Compare(g, off);
+
+        SimCPU cnr = init;
+        cnr.setCouplings(nr);
+        cnr.step(model::kDt, J, K, def.F, def.R, CursorInput{});
+        gpu.Upload(init);
+        gpu.SetCouplings(nr);
+        gpu.Step(1, model::kDt, J, K, def.F, def.R, CursorInput{});
+        gpu.Readback(g);
+        const MaxErr eNr = Compare(g, cnr);
+        gpu.Reduce();
+        gpu.Finish();
+        GpuStats got;
+        const SpeciesStats want = cnr.speciesStats();
+        const bool have = gpu.Stats(got) && got.species.valid;
+        const double statErr = have ? std::max({std::fabs(got.species.fracB - want.fracB), std::fabs(got.species.RA - want.RA),
+                                                std::fabs(got.species.RB - want.RB)})
+                                    : 1e9;
+
+        std::vector<float> whole, sliced;
+        gpu.Upload(init);
+        gpu.Step(30, model::kDt, J, K, def.F, def.R, CursorInput{});
+        gpu.Readback(whole);
+        gpu.Upload(init);
+        gpu.Step(30, model::kDt, J, K, def.F, def.R, CursorInput{}, 300);
+        gpu.Readback(sliced);
+        double sliceDiff = 0;
+        for (size_t i = 0; i < whole.size(); i++) sliceDiff = std::max(sliceDiff, (double)std::fabs(whole[i] - sliced[i]));
+        gpu.SetCouplings(model::SpeciesCouplings{});
+
+        speciesOk = cpuEq < 1e-12 && eEq.x < kOneStepTol && eEq.th < kOneStepTol && eNr.x < kOneStepTol &&
+                    eNr.th < kOneStepTol && statErr < 1e-5 && sliceDiff == 0.0;
+        std::printf("two species, N=1000, fB=0.4: equal matrices vs one species CPU %.1e, GPU %.1e; non-reciprocal "
+                    "1 step %.1e, stats %.1e, split steps %.1e  %s\n", cpuEq, std::max(eEq.x, eEq.th),
+                    std::max(eNr.x, eNr.th), statErr, sliceDiff, speciesOk ? "PASS" : "FAIL");
+    }
+    allOk = allOk && speciesOk;
+
     // Rewind snapshots: restore must be exact, and re-running from a restored state must
     // reproduce the original trajectory bit for bit (same state + params -> same result).
     bool rewindOk = true;
@@ -903,6 +988,8 @@ int main(int argc, char** argv) {
     ui.P.v0On = args.v0 != 0;
     ui.P.omega0 = args.omega0;
     ui.P.omega0On = args.omega0 != 0;
+    ui.P.sp = args.sp;
+    ui.P.fracB = args.fracB;
     ui.P.dtOn = args.dt != model::kDt;
     ui.phasePlot = args.phasePlot;
     ui.strip = args.strip;
@@ -925,6 +1012,7 @@ int main(int argc, char** argv) {
     // in model time (frozen while paused). Each snapshot keeps its α, so rewinding shows it as it was.
     double frameAngle = 0;
     double appliedOmega0 = 0;       // ω0 the current ω were drawn / shifted with
+    double appliedFracB = -1;       // fraction of B the current species labels were made with
     double plotRMax = 2.0;          // radius axis of the |x − COM| vs ω plot (smoothed)
     std::vector<double> histAngle;  // α per history slot
     std::vector<double> histTime;   // model time per history slot (dt can change mid-run)
@@ -976,6 +1064,8 @@ int main(int argc, char** argv) {
     auto init = [&]() {
         sim.init((int)ui.P.N, ui.P.S, ui.P.Omega0Eff());
         appliedOmega0 = ui.P.Omega0Eff();
+        sim.setSpecies(ui.P.fracB);  // labels exist either way; they only matter with two species on
+        appliedFracB = ui.P.fracB;
         if (useGpu) gpu.Upload(sim);
         camX = 0; camY = 0;
         frameAngle = 0;
@@ -1142,6 +1232,15 @@ int main(int argc, char** argv) {
             if (useGpu) gpu.SetOmega(sim.omega());
             resetHistory();
         }
+
+        // Two species: relabel when the fraction changes (labels are not in snapshots: no history restart)
+        if (ui.P.fracB != appliedFracB) {
+            sim.setSpecies(ui.P.fracB);
+            appliedFracB = ui.P.fracB;
+            if (useGpu) gpu.SetSpecies(sim.species());
+        }
+        sim.setCouplings(ui.P.sp);
+        if (useGpu) { gpu.SetCouplings(ui.P.sp); gpu.SetRings(ui.P.sp.on); }
 
         // --- simulate ---
         if (!ui.paused && !reviewing) {
@@ -1332,11 +1431,14 @@ int main(int argc, char** argv) {
                 const RotationStats rs = sim.rotation();
                 hud.rotValid = rs.valid; hud.Labs = rs.Labs; hud.Lnet = rs.Lnet;
                 hud.locked = sim.freqStats(lockTol).locked;
+                const SpeciesStats ss = sim.speciesStats();
+                hud.RA = ss.RA; hud.RB = ss.RB; hud.seg = ss.seg;
             } else if (gpu.Stats(gpuStats)) {
                 hud.valid = true;
                 hud.Splus = gpuStats.op.Splus; hud.Sminus = gpuStats.op.Sminus; hud.R = gpuStats.op.R;
                 hud.rotValid = gpuStats.rot.valid; hud.Labs = gpuStats.rot.Labs; hud.Lnet = gpuStats.rot.Lnet;
                 hud.locked = gpuStats.freq.locked;
+                hud.RA = gpuStats.species.RA; hud.RB = gpuStats.species.RB; hud.seg = gpuStats.species.seg;
             }
             const double now = GetTime();
             hud.fps = perfFrames / std::max(1e-6, now - perfT0);
@@ -1354,6 +1456,8 @@ int main(int argc, char** argv) {
         hud.torque = ui.P.TorqueEff();
         hud.dt = ui.P.DtEff();
         hud.v0 = ui.P.V0Eff();
+        hud.species = ui.P.sp.on;
+        hud.nonReciprocal = ui.P.sp.on && ui.P.sp.NonReciprocal();
         hud.omega0 = ui.P.Omega0Eff();
         hud.frameOn = ui.frameOn;
         hud.frameOmega = omegaNow;

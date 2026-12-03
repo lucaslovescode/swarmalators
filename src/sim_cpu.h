@@ -1,6 +1,7 @@
 // Double-precision CPU reference simulation: a straight port of step()/init()/setFreqs()/
 // orderParams() from reference/swarmalator_reference.html.
 #pragma once
+#include "model.h"
 #include <cstdint>
 #include <random>
 #include <vector>
@@ -32,6 +33,10 @@ struct RotationStats {
 // particles within tol of it (frequency-locked).
 struct FreqStats { double mean = 0, locked = 0; };
 
+// Two-species diagnostics (addition): fraction of B, sync R of each species, and segregation: the distance
+// between the species' centers of mass over the swarm's rms radius (0 mixed, ≳ 1 separated).
+struct SpeciesStats { bool valid = false; double fracB = 0, RA = 0, RB = 0, seg = 0; };
+
 class SimCPU {
 public:
     explicit SimCPU(uint64_t seed);
@@ -59,6 +64,13 @@ public:
     OrderParams orderParams() const;
     RotationStats rotation() const;  // of the last step (see RotationStats)
     FreqStats freqStats(double tol) const;
+    SpeciesStats speciesStats() const;
+
+    // Two species (addition): label the first round(fracB·N) particles B; set the pair couplings used by step()
+    // (with sp.on false, step() uses its J and K arguments: the reference).
+    void setSpecies(double fracB);
+    void setCouplings(const model::SpeciesCouplings& sp) { sp_ = sp; }
+    const std::vector<int>& species() const { return species_; }
 
     int N() const { return n_; }
     const std::vector<double>& x() const { return x_; }
@@ -74,6 +86,8 @@ private:
     int n_ = 0;
     std::vector<double> x_, y_, th_, w_;
     std::vector<double> rate_;  // smoothed effective frequency θ̇ (a diagnostic; not in snapshots)
+    std::vector<int> species_;  // 0 = A, 1 = B (constant per init; not in snapshots)
+    model::SpeciesCouplings sp_;
     std::vector<double> vx_, vy_, cs_, sn_, dth_;  // per-step scratch
     std::vector<double> ox_, oy_, ux_, uy_;        // last step: start positions and velocities
     bool motion_ = false;                          // ox_.. describe the step that made this state

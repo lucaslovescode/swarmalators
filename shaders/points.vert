@@ -20,10 +20,12 @@ uniform float uFreqCenter;
 uniform float uFreqScale;
 uniform int uPlot;
 uniform float uRMax;
+uniform int uRings;      // two species: species B drawn as rings
 uniform float uFrame;    // rotating-frame angle α (view only; addition, user request): the view turns by α
 
 out vec2 vLocal;         // px offset from the dot center
 out vec3 vColor;
+out float vRing;         // 1: draw as a ring (species B)
 
 const float kTau = 6.28318530717958647692;
 const float kSat = 0.85, kLight = 0.62;  // hsl(h 85% 62%)
@@ -63,6 +65,7 @@ void main() {
     vLocal = kCorners[corner] * half_;
     vec2 px;
     float rate = aux[agent].y;
+    vRing = (uRings != 0 && aux[agent].x > 0.5) ? 1.0 : 0.0;
     if (uMode == 1) {
         vec2 d = s.xy - uCam;
         vec2 f;  // position in the plot, 0..1 each, y up

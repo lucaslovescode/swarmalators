@@ -86,6 +86,20 @@ constexpr double kTorqueCore = 0.2;  // c: vortex core radius, world units
 constexpr double kV0Max = 1.0, kV0Step = 0.01;
 constexpr double kOmega0Max = 2.0, kOmega0Step = 0.01;
 
+// --- two species (addition, user request): opt-in ---
+// A fraction fB of the particles (the first round(fB·N) indices: positions are random, so this is a random
+// subset) is species B, the rest A. Each pair uses the couplings of (receiver i's species a, source j's b):
+//   ẋ_i += 1/N Σ x̂_ij (1 + J_ab cos Δθ)/|x_ij| − x_ij/|x_ij|²,   θ̇_i = ω_i + 1/N Σ K_ab sin Δθ / |x_ij|
+// With J_AB ≠ J_BA (or K) the interactions are non-reciprocal: momentum and angular momentum are no longer
+// conserved (chasing states). Matrices are stored row = receiver: {J_AA, J_AB, J_BA, J_BB}.
+constexpr double kSpeciesFracDefault = 0.5;
+struct SpeciesCouplings {
+    bool on = false;
+    double J[4] = {1, 1, 1, 1};  // AA, AB (A feels B), BA (B feels A), BB
+    double K[4] = {0, 0, 0, 0};
+    bool NonReciprocal() const { return J[1] != J[2] || K[1] != K[2]; }
+};
+
 // --- time step dt (addition, user request): opt-in, kDt (the reference's) by default ---
 // For checking that a pattern is physics and not forward-Euler error (large J or K). Model time per frame
 // stays 5·Speed·kDt, so a smaller dt takes more steps per frame (within the 12 ms budget).
@@ -142,6 +156,9 @@ struct Params {
     double omega0 = 0.0;  // mean natural frequency
     bool omega0On = false;
     double Omega0Eff() const { return omega0On ? omega0 : 0.0; }
+    // Two species (addition, user request; see SpeciesCouplings). While on, J and K above are not used.
+    SpeciesCouplings sp;
+    double fracB = kSpeciesFracDefault;
 };
 
 struct Preset { const char* name; double J, K; };

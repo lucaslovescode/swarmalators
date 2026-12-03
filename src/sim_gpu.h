@@ -16,6 +16,7 @@ struct GpuStats {
     OrderParams op;
     RotationStats rot;  // angular momentum of the last completed step
     FreqStats freq;     // smoothed effective frequency: mean and locked fraction (tolerance from Reduce)
+    SpeciesStats species;  // two species: fraction of B, R per species, segregation
 };
 
 class SimGPU {
@@ -51,6 +52,11 @@ public:
     void SetTorque(double torque) { torque_ = torque; }
     // Self-propulsion speed v0 (model::kV0Max comment) for the following steps; 0 = off.
     void SetPropulsion(double v0) { v0_ = v0; }
+    // Two species (model::SpeciesCouplings): couplings for the following steps; labels from the CPU sim
+    // (aux.x; Upload also copies them). Rings: draw species B hollow.
+    void SetCouplings(const model::SpeciesCouplings& sp) { sp_ = sp; }
+    void SetSpecies(const std::vector<int>& species);
+    void SetRings(bool on) { rings_ = on; }
     // Read the current state back as 4·N floats (x, y, θ, ω per agent). Synchronizes: tests only.
     void Readback(std::vector<float>& out) const;
     // Per-particle extras, 4 floats each: (species, smoothed θ̇, 0, 0).
@@ -110,6 +116,9 @@ private:
     double eta_ = 0;
     double torque_ = 0;
     double v0_ = 0;
+    model::SpeciesCouplings sp_;
+    bool rings_ = false;
+    int locSpecies_ = -1, locJm_ = -1, locKm_ = -1, dlocRings_ = -1;
     int locV0_ = -1;
     unsigned int stepCounter_ = 0;  // completed steps, seeds the phase noise
 

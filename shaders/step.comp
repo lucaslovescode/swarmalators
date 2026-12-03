@@ -28,6 +28,9 @@ uniform vec2 uMouse;       // cursor, world units
 uniform int uCursorOn;     // pointer over canvas && F > 0
 uniform float uNoise;      // η·sqrt(dt): Euler–Maruyama phase noise (0 = off, the reference model)
 uniform uint uNoiseSeed;   // changes every step; the noise is a hash of (particle, seed)
+uniform int uSpecies;      // two species on: per-pair couplings from uJm / uKm (model.h SpeciesCouplings)
+uniform vec4 uJm;          // J_AA, J_AB, J_BA, J_BB (row = receiver)
+uniform vec4 uKm;
 uniform float uFreqAlpha;  // EMA weight of the smoothed θ̇ (model::FreqSmoothAlpha)
 uniform float uV0;         // self-propulsion speed along (cos θ, sin θ) (0 = off; model.h kV0Max)
 uniform float uTorque;     // τ: vortex drive about the COM (0 = off, the reference model; model.h kTorqueMax)
@@ -39,6 +42,7 @@ const float kCursorRange = 2.5;  // if (r < R * 2.5)
 const float kTau = 6.28318530717958647692;
 
 shared vec4 tile[TILE];  // x, y, cos θ, sin θ
+shared float tileS[TILE];  // species of j (two-species mode)
 
 // PCG hash (Jarzynski & Olano 2020) -> uniform in (0, 1)
 uint pcg(uint v) {
@@ -62,6 +66,8 @@ void main() {
     float ci = cos(si.z), sn = sin(si.z);
     vec2 v = vec2(0.0);
     float d = 0.0;
+    float sa = aux[min(i, uN - 1)].x;  // own species
+    vec2 Jrow = sa < 0.5 ? uJm.xy : uJm.zw, Krow = sa < 0.5 ? uKm.xy : uKm.zw;  // couplings felt from A, from B
     vec2 com = vec2(0.0);  // Σ x_j, for the vortex center (only with torque); same order in every invocation
 
     for (int base = 0; base < uN; base += TILE) {
@@ -69,6 +75,7 @@ void main() {
         if (j < uN) {
             vec4 sj = stateIn[j];
             tile[gl_LocalInvocationID.x] = vec4(sj.xy, cos(sj.z), sin(sj.z));
+            tileS[gl_LocalInvocationID.x] = aux[j].x;
         }
         barrier();
         int count = min(TILE, uN - base);
@@ -82,9 +89,16 @@ void main() {
             float invR = inversesqrt(r2);
             float cosD = t.z * ci + t.w * sn;  // cos(θj − θi)
             float sinD = t.w * ci - t.z * sn;  // sin(θj − θi)
-            float a = (1.0 + uJ * cosD) * invR - invR * invR;  // (1 + J cos)/r − 1/r²
-            v += dxy * a;
-            d += sinD * invR;
+            if (uSpecies != 0) {
+                float sb = tileS[k];
+                float a = (1.0 + mix(Jrow.x, Jrow.y, sb) * cosD) * invR - invR * invR;
+                v += dxy * a;
+                d += mix(Krow.x, Krow.y, sb) * sinD * invR;  // K inside the sum
+            } else {
+                float a = (1.0 + uJ * cosD) * invR - invR * invR;  // (1 + J cos)/r − 1/r²
+                v += dxy * a;
+                d += sinD * invR;
+            }
         }
         barrier();
     }
@@ -111,11 +125,9 @@ void main() {
         x = com + vec2(ca * dc.x - sa * dc.y, sa * dc.x + ca * dc.y) + u * uDt;
         u += w * vec2(-dc.y, dc.x);
     }
-    float drift = si.w + uK * invN * d;
+    float drift = uSpecies != 0 ? si.w + invN * d : si.w + uK * invN * d;
     float th = si.z + drift * uDt;
-    vec4 ax = aux[i];
-    ax.y += uFreqAlpha * (drift - ax.y);
-    aux[i] = ax;
+    aux[i].y += uFreqAlpha * (drift - aux[i].y);  // only .y: other invocations read .x (species)
     if (uNoise > 0.0) th += uNoise * gaussian(i);
     th = mod(th, kTau);  // keep θ in [0, 2π): float32 drifts if it grows unbounded
     stateOut[i] = vec4(x, th, si.w);

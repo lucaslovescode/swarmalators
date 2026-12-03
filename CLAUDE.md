@@ -142,6 +142,24 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
 - GPU: `step.comp` sums Σx_j in its tile loop (only when τ ≠ 0), same order in every invocation, so split steps
   stay bit-identical. `--validate` checks 1 step vs the CPU, L_net against the formula, and the split path.
 
+## Two species (addition, user request: opt-in model change)
+
+- Species B = the first round(fB·N) particles (random positions, so a random subset), A the rest; labels in
+  `SimCPU::species()` and aux.x on the GPU (constant per init, not in snapshots; changing fB relabels live).
+  Each pair uses (J, K)[receiver a][source b] (`model::SpeciesCouplings`, row = receiver: {AA, AB, BA, BB}):
+  `ẋ_i += 1/N Σ x̂(1 + J_ab cos Δθ)/r − x/r²`, `θ̇_i = ω_i + 1/N Σ K_ab sin Δθ / r` (K inside the sum). While on, the
+  J and K sliders are not used. J_AB ≠ J_BA or K_AB ≠ K_BA is non-reciprocal: momentum and L are not conserved.
+- `SimCPU::step` splits the j > i pair loop into i-side and j-side couplings when on; `step.comp` stages species in
+  `tileS` and picks J, K per pair (a uniform branch; the species-off path is the old code). Species B are drawn as
+  rings (`points.frag`). `reduce.comp` C lanes add the B fraction, B COM and B order parameter (`GpuStats::species`,
+  `SimCPU::speciesStats`): R per species and segregation = |COM_A − COM_B| / rms radius. HUD: `A/B R`, `seg`,
+  `non-recip.`.
+- Menu → Model → "Two species": fraction of B, 2×2 J and K matrices (number boxes, start from the J, K sliders),
+  "Set all to J, K sliders". Saved sets: optional fields 13–22. `--species F --Jm AA,AB,BA,BB --Km ...` (GUI and
+  sweeps).
+- `--validate`: equal matrices give exactly the one-species CPU result and the GPU matches it to float rounding;
+  non-reciprocal 1 step vs CPU; species stats vs CPU; split steps bit-identical.
+
 ## Chiral particles (addition, user request: opt-in model change, v0 = ω0 = 0 = the reference)
 
 - `ẋ_i += v0 · (cos θ_i, sin θ_i)` (start-of-step θ) and `ω_i = ω0 + σ·N(0,1)`. A lone particle swims a circle of
@@ -236,7 +254,7 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   overrides it. Fonts are re-rasterized at the scaled size (crisp). The default window size grows by the
   same factor (max 90% of the monitor). Dots and the canvas are not scaled.
   **Menu (addition, user request):** a "Menu ▾" button at the top-left of the canvas opens a dropdown with tabs
-  (`UiMenu`): *Model* (Phase noise η, Torque τ, Time step dt: checked = on with its slider), *View* (color mode, inset plot type, Order-parameter chart, Co-rotating
+  (`UiMenu`): *Model* (Phase noise η, Torque τ, Time step dt, Self-propulsion v0, Mean frequency ω0, Two species: checked = on), *View* (color mode, inset plot type, Order-parameter chart, Co-rotating
   frame) and *Experiment* (Parameter ramp, Custom J, K ranges). It stays open while
   the canvas is used (closes with the button or Esc); the canvas pointer ignores it (`UiMenuRect`).
   Panel groups: States (preset grid) · Coupling (J, K, σ) · Cursor (strength, radius) ·

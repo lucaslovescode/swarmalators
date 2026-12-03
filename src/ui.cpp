@@ -603,6 +603,24 @@ void NumberBox(Rectangle r, BoundBox& b, double& v, double lo, double hi, int de
     }
 }
 BoundBox gRampBox[3];  // ramp from, to, rate
+BoundBox gSpBox[8];    // two species: J_AA, J_AB, J_BA, J_BB, K_AA, ...
+
+// 2×2 coupling matrix editor: rows = receiver (on A, on B), columns = source (from A, from B).
+void MatrixEditor(float x, float& y, float w, const char* name, double* m, BoundBox* boxes) {
+    const float rowH = Px(28), labW = Px(44), gap = Px(kBtnGap);
+    const float boxW = (w - labW - gap) / 2;
+    Text(F.body13, name, x, y + Px(2), pal::fg);
+    Text(F.mono11, "from A", x + labW, y + Px(3), pal::muted);
+    Text(F.mono11, "from B", x + labW + boxW + gap, y + Px(3), pal::muted);
+    y += Px(kCtrlLabelH) + Px(kCtrlGap);
+    for (int row = 0; row < 2; row++) {
+        Text(F.mono11, row == 0 ? "on A" : "on B", x, y + (rowH - F.mono11.baseSize) / 2, pal::muted);
+        for (int c = 0; c < 2; c++)
+            NumberBox({x + labW + c * (boxW + gap), y, boxW, rowH}, boxes[2 * row + c], m[2 * row + c],
+                      -model::kCouplingBoundMax, model::kCouplingBoundMax, 2);
+        y += rowH + Px(4);
+    }
+}
 
 }  // namespace
 
@@ -683,6 +701,7 @@ bool UiTextEditing() {
     bool any = gNameEdit;
     for (const BoundBox& b : gBound) any = any || b.edit;
     for (const BoundBox& b : gRampBox) any = any || b.edit;
+    for (const BoundBox& b : gSpBox) any = any || b.edit;
     return any;
 }
 
@@ -853,6 +872,13 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         full.push_back({"  locked ", m, pal::muted});
         full.push_back({TextFormat("%.2f", h.locked), m, pal::fg});
     }
+    if (h.species) {
+        full.push_back({"  A/B R ", m, pal::muted});
+        full.push_back({TextFormat("%.2f/%.2f", h.RA, h.RB), m, pal::fg});
+        full.push_back({"  seg ", m, pal::muted});
+        full.push_back({TextFormat("%.2f", h.seg), m, pal::fg});
+        if (h.nonReciprocal) full.push_back({"  non-recip.", m, pal::accent});
+    }
     if (h.v0 != 0) {
         full.push_back({"  v0 ", m, pal::muted});
         full.push_back({TextFormat("%.2f", h.v0), m, pal::fg});
@@ -955,7 +981,7 @@ bool CheckRow(float x, float& y, const char* label, bool& on) {
 Rectangle UiMenuRect() { return gMenuBlock; }
 
 bool UiMenuActive(const UiState& s) {
-    return s.ramp.running || s.P.v0On || s.P.omega0On || s.P.etaOn || s.P.torqueOn || s.P.dtOn || s.frameOn || gCustomRanges;
+    return s.ramp.running || s.P.sp.on || s.P.v0On || s.P.omega0On || s.P.etaOn || s.P.torqueOn || s.P.dtOn || s.frameOn || gCustomRanges;
 }
 
 void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaValid) {
@@ -1014,6 +1040,26 @@ void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaVali
             SliderCtrl(x, y, w, "Mean frequency ω0", P.omega0, kRangeOmega0.mn, kRangeOmega0.mx, kRangeOmega0.step, 2, true,
                        &P.omega0On);
         else CheckRow(x, y, "Mean frequency ω0", P.omega0On);
+        y += Px(kMenuItemGap);
+        // Two species: fraction of B and per-pair couplings (the J, K sliders are not used while on)
+        if (CheckRow(x, y, "Two species (B = rings)", P.sp.on) && P.sp.on) {
+            for (int k = 0; k < 4; k++) { P.sp.J[k] = P.J; P.sp.K[k] = P.K; }  // start from the current J, K
+        }
+        if (P.sp.on) {
+            y += Px(kCtrlGap) * 2;
+            SliderCtrl(x, y, w, "Fraction of B", P.fracB, 0.0, 1.0, 0.01, 2, true);
+            y += Px(kGroupGap);
+            MatrixEditor(x, y, w, "J", P.sp.J, gSpBox);
+            y += Px(kCtrlGap);
+            MatrixEditor(x, y, w, "K", P.sp.K, gSpBox + 4);
+            y += Px(kCtrlGap);
+            const float bw = Px(150);
+            if (Button({x, y, bw, Px(26)}, "Set all to J, K sliders", false, TEXT_ALIGN_CENTER))
+                for (int k = 0; k < 4; k++) { P.sp.J[k] = P.J; P.sp.K[k] = P.K; }
+            Text(F.mono11, P.sp.NonReciprocal() ? "non-reciprocal" : "reciprocal", x + bw + Px(10),
+                 y + (Px(26) - F.mono11.baseSize) / 2, P.sp.NonReciprocal() ? pal::accent : pal::muted);
+            y += Px(26);
+        }
     } else if (gMenuTab == 1) {
         auto choice = [&](const char* label, const char* const* names, int n, int& v) {
             Text(F.body13, label, x, y + Px(1), pal::fg);

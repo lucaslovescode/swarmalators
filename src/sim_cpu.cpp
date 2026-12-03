@@ -26,7 +26,38 @@ void SimCPU::init(int N, double sigma, double omega0) {
         y_[i] = (uniform() * 2 - 1) * model::kInitHalfWidth;
         th_[i] = uniform() * kTau;
     }
+    species_.assign(N, 0);
     setFreqs(sigma, omega0);
+}
+
+void SimCPU::setSpecies(double fracB) {
+    const int nB = (int)std::lround(std::clamp(fracB, 0.0, 1.0) * n_);
+    species_.assign(n_, 0);
+    for (int i = 0; i < nB; i++) species_[i] = 1;
+}
+
+SpeciesStats SimCPU::speciesStats() const {
+    SpeciesStats st;
+    int nB = 0;
+    double ax = 0, ay = 0, bx = 0, by = 0, ac = 0, as = 0, bc = 0, bs = 0, cx = 0, cy = 0;
+    for (int i = 0; i < n_; i++) {
+        const double c = std::cos(th_[i]), s = std::sin(th_[i]);
+        cx += x_[i]; cy += y_[i];
+        if (species_[i]) { nB++; bx += x_[i]; by += y_[i]; bc += c; bs += s; }
+        else { ax += x_[i]; ay += y_[i]; ac += c; as += s; }
+    }
+    const int nA = n_ - nB;
+    if (nA == 0 || nB == 0) return st;
+    cx /= n_; cy /= n_;
+    double r2 = 0;
+    for (int i = 0; i < n_; i++) r2 += (x_[i] - cx) * (x_[i] - cx) + (y_[i] - cy) * (y_[i] - cy);
+    const double rms = std::sqrt(r2 / n_);
+    st.valid = true;
+    st.fracB = (double)nB / n_;
+    st.RA = std::hypot(ac, as) / nA;
+    st.RB = std::hypot(bc, bs) / nB;
+    st.seg = rms > 0 ? std::hypot(ax / nA - bx / nB, ay / nA - by / nB) / rms : 0;
+    return st;
 }
 
 void SimCPU::shiftFreqs(double delta) {
@@ -54,6 +85,29 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
     for (int i = 0; i < N; i++) { cs_[i] = std::cos(th_[i]); sn_[i] = std::sin(th_[i]); }
 
     // Pairwise interactions, using the antisymmetry of each pair term (j > i only).
+    if (sp_.on) {
+        // Two species: i feels j with (J, K)[a b], j feels i with (J, K)[b a]; the geometric parts are shared.
+        for (int i = 0; i < N; i++) {
+            const double xi = x_[i], yi = y_[i], ci = cs_[i], si = sn_[i];
+            const int a = species_[i];
+            double ax = 0, ay = 0, at = 0;
+            for (int j = i + 1; j < N; j++) {
+                const int b = species_[j];
+                const double dx = x_[j] - xi, dy = y_[j] - yi;
+                const double r2 = dx * dx + dy * dy + model::kSoftening;
+                const double r = std::sqrt(r2);
+                const double cj = cs_[j], sj = sn_[j];
+                const double cosD = cj * ci + sj * si;
+                const double sinD = sj * ci - cj * si;
+                const double ai = (1 + sp_.J[2 * a + b] * cosD) / r - 1 / r2;  // on i, from j
+                const double aj = (1 + sp_.J[2 * b + a] * cosD) / r - 1 / r2;  // on j, from i
+                ax += dx * ai; ay += dy * ai; vx_[j] -= dx * aj; vy_[j] -= dy * aj;
+                const double s = sinD / r;
+                at += sp_.K[2 * a + b] * s; dth_[j] -= sp_.K[2 * b + a] * s;
+            }
+            vx_[i] += ax; vy_[i] += ay; dth_[i] += at;
+        }
+    } else
     for (int i = 0; i < N; i++) {
         const double xi = x_[i], yi = y_[i], ci = cs_[i], si = sn_[i];
         double ax = 0, ay = 0, at = 0;
@@ -104,7 +158,7 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
             ux_[i] = ux; uy_[i] = uy;
             x_[i] += ux * dt; y_[i] += uy * dt;
         }
-        const double drift = w_[i] + K * invN * dth_[i];
+        const double drift = w_[i] + (sp_.on ? invN * dth_[i] : K * invN * dth_[i]);  // species: K inside the sum
         th_[i] += drift * dt;
         rate_[i] += alpha * (drift - rate_[i]);
         if (kick > 0) th_[i] += kick * gauss(rng_);

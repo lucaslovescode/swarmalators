@@ -15,13 +15,15 @@
 // A third accumulator C (addition) carries the smoothed effective frequency θ̇ = aux.y:
 //   pass 0: C = (θ̇, 0, 0, 0)  → pass 1: result[4].x = mean θ̇
 //   pass 2: C = (|θ̇ − mean| < uLockTol, 0, 0, 0)  → pass 3: result[4].y = locked fraction
+// and the species B sums (aux.x = 1 for B): pass 0 C.yzw = (isB, isB·x, isB·y) → result[4].z = fraction of B,
+// result[5].xy = Σ isB·x / N; pass 2 C.yz = isB·(cos θ, sin θ) → result[5].zw.
 // The CPU takes the magnitudes: S+ = |result[1].xy|, S− = |result[1].zw|, R = |result[2].xy|;
 // Lnet = result[2].z, Labs = result[2].w, I = result[3].w (valid when result[3].z ≠ 0).
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer State { vec4 state[]; };
 layout(std430, binding = 2) buffer Partials { vec4 partial[]; };  // 3 per group: A, B, C
-layout(std430, binding = 3) buffer Result { vec4 result[]; };     // 5 vec4
+layout(std430, binding = 3) buffer Result { vec4 result[]; };     // 6 vec4
 layout(std430, binding = 4) readonly buffer Motion { vec4 motion[]; };
 layout(std430, binding = 5) readonly buffer Aux { vec4 aux[]; };
 
@@ -60,7 +62,8 @@ void main() {
                 vec4 m = uMotion != 0 ? motion[i] : vec4(0.0);
                 a = vec4(s.xy, m.xy);
                 b = vec4(m.zw, dot(m.xy, m.xy), 0.0);
-                c4 = vec4(aux[i].y, 0.0, 0.0, 0.0);
+                float isB = aux[i].x;
+                c4 = vec4(aux[i].y, isB, isB * s.xy);
             } else {
                 vec2 d = s.xy - result[0].xy;
                 float len = length(d);
@@ -75,7 +78,8 @@ void main() {
                     l = r0.x * dv.y - r0.y * dv.x;
                 }
                 b = vec4(c, sn, l, abs(l));
-                c4 = vec4(abs(aux[i].y - result[4].x) < uLockTol ? 1.0 : 0.0, 0.0, 0.0, 0.0);
+                float isB = aux[i].x;
+                c4 = vec4(abs(aux[i].y - result[4].x) < uLockTol ? 1.0 : 0.0, isB * c, isB * sn, 0.0);
             }
         }
         sA[t] = a;
@@ -103,11 +107,13 @@ void main() {
                 result[0] = sA[0] * invN;
                 vec2 com0 = sA[0].zw * invN;
                 result[3] = vec4(sB[0].xy * invN, float(uMotion), max(sB[0].z * invN - dot(com0, com0), 0.0));
-                result[4] = vec4(sC[0].x * invN, 0.0, 0.0, 0.0);
+                result[4] = vec4(sC[0].x * invN, 0.0, sC[0].y * invN, 0.0);
+                result[5].xy = sC[0].zw * invN;
             } else {
                 result[1] = sA[0] * invN;
                 result[2] = sB[0] * invN;
                 result[4].y = sC[0].x * invN;
+                result[5].zw = sC[0].yz * invN;
             }
         }
     }

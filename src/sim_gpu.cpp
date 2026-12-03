@@ -14,7 +14,7 @@
 namespace {
 
 constexpr int kLocalSize = 256;  // must match local_size_x in step.comp / reduce.comp
-constexpr int kResultVec4 = 5;   // reduce.comp result[] size
+constexpr int kResultVec4 = 6;   // reduce.comp result[] size
 constexpr double kTimerSmoothing = 0.2;
 constexpr long long kInitialRows = 8192;  // rows per frame before the first timer result at a new N
 
@@ -122,6 +122,10 @@ bool SimGPU::Load() {
     rlocLockTol_ = rlGetLocationUniform(reduceProg_, "uLockTol");
     locFreqAlpha_ = rlGetLocationUniform(stepProg_, "uFreqAlpha");
     locV0_ = rlGetLocationUniform(stepProg_, "uV0");
+    locSpecies_ = rlGetLocationUniform(stepProg_, "uSpecies");
+    locJm_ = rlGetLocationUniform(stepProg_, "uJm");
+    locKm_ = rlGetLocationUniform(stepProg_, "uKm");
+    dlocRings_ = rlGetLocationUniform(drawProg_, "uRings");
     dlocCam_ = rlGetLocationUniform(drawProg_, "uCam");
     dlocScale_ = rlGetLocationUniform(drawProg_, "uScale");
     dlocView_ = rlGetLocationUniform(drawProg_, "uView");
@@ -176,7 +180,10 @@ void SimGPU::Upload(const SimCPU& cpu) {
     rlUpdateShaderBuffer(buf_[cur_], data.data(), (unsigned)(data.size() * sizeof(float)), 0);
     {
         std::vector<float> aux(4 * (size_t)N, 0.0f);
-        for (int i = 0; i < N; i++) aux[4 * i + 1] = (float)cpu.rate()[i];
+        for (int i = 0; i < N; i++) {
+            aux[4 * i + 0] = (float)cpu.species()[i];
+            aux[4 * i + 1] = (float)cpu.rate()[i];
+        }
         rlUpdateShaderBuffer(aux_, aux.data(), (unsigned)(aux.size() * sizeof(float)), 0);
     }
     generation_++;
@@ -244,6 +251,12 @@ int SimGPU::RunRows(long long rows, double dt, double J, double K, double F, dou
     rlSetUniform(locTorque_, &torque, RL_SHADER_UNIFORM_FLOAT, 1);
     const float v0 = (float)v0_;
     rlSetUniform(locV0_, &v0, RL_SHADER_UNIFORM_FLOAT, 1);
+    const int spOn = sp_.on ? 1 : 0;
+    const float jm[4] = {(float)sp_.J[0], (float)sp_.J[1], (float)sp_.J[2], (float)sp_.J[3]};
+    const float km[4] = {(float)sp_.K[0], (float)sp_.K[1], (float)sp_.K[2], (float)sp_.K[3]};
+    rlSetUniform(locSpecies_, &spOn, RL_SHADER_UNIFORM_INT, 1);
+    rlSetUniform(locJm_, jm, RL_SHADER_UNIFORM_VEC4, 1);
+    rlSetUniform(locKm_, km, RL_SHADER_UNIFORM_VEC4, 1);
     rlSetUniform(locTorqueCore2_, &core2, RL_SHADER_UNIFORM_FLOAT, 1);
     int completed = 0;
     long long left = rows;
@@ -328,6 +341,14 @@ void SimGPU::Readback(std::vector<float>& out) const {
     rlReadShaderBuffer(buf_[cur_], out.data(), (unsigned)(out.size() * sizeof(float)), 0);
 }
 
+void SimGPU::SetSpecies(const std::vector<int>& species) {
+    std::vector<float> aux;
+    ReadbackAux(aux);
+    for (int i = 0; i < n_ && i < (int)species.size(); i++) aux[4 * i] = (float)species[i];
+    rlUpdateShaderBuffer(aux_, aux.data(), (unsigned)(aux.size() * sizeof(float)), 0);
+    rowsDone_ = 0;  // restart a partial step so every row of it sees the same labels
+}
+
 void SimGPU::ReadbackAux(std::vector<float>& out) const {
     out.resize(4 * (size_t)n_);
     if (n_ == 0) return;
@@ -391,6 +412,20 @@ bool SimGPU::Stats(GpuStats& out) {
         stats_.rot.I = r[15];
         stats_.freq.mean = r[16];
         stats_.freq.locked = r[17];
+        {  // two species, from the B sums and the totals (A = total − B)
+            SpeciesStats& sp = stats_.species;
+            const double fB = r[18], fA = 1 - fB;
+            sp.valid = fB > 0 && fA > 0;
+            if (sp.valid) {
+                sp.fracB = fB;
+                sp.RB = std::hypot(r[22], r[23]) / fB;
+                sp.RA = std::hypot(r[8] - r[22], r[9] - r[23]) / fA;
+                const double bx = r[20] / fB, by = r[21] / fB;
+                const double ax = (r[0] - r[20]) / fA, ay = (r[1] - r[21]) / fA;
+                const double rms = stats_.rot.I > 0 ? std::sqrt(stats_.rot.I) : 0;
+                sp.seg = rms > 0 ? std::hypot(ax - bx, ay - by) / rms : 0;
+            }
+        }
         statsValid_ = true;
         break;
     }
@@ -405,6 +440,8 @@ void SimGPU::ApplyLook() {
     rlSetUniform(dlocFreqScale_, &sc, RL_SHADER_UNIFORM_FLOAT, 1);
     rlSetUniform(dlocPlot_, &plot_, RL_SHADER_UNIFORM_INT, 1);
     rlSetUniform(dlocRMax_, &rm, RL_SHADER_UNIFORM_FLOAT, 1);
+    const int rings = rings_ ? 1 : 0;
+    rlSetUniform(dlocRings_, &rings, RL_SHADER_UNIFORM_INT, 1);
     rlBindShaderBuffer(aux_, 5);
 }
 
