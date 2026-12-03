@@ -49,6 +49,8 @@ public:
     void SetPhaseNoise(double eta) { eta_ = eta; }
     // Torque drive τ (model::kTorqueMax comment) for the following steps; 0 = off.
     void SetTorque(double torque) { torque_ = torque; }
+    // Self-propulsion speed v0 (model::kV0Max comment) for the following steps; 0 = off.
+    void SetPropulsion(double v0) { v0_ = v0; }
     // Read the current state back as 4·N floats (x, y, θ, ω per agent). Synchronizes: tests only.
     void Readback(std::vector<float>& out) const;
     // Per-particle extras, 4 floats each: (species, smoothed θ̇, 0, 0).
@@ -107,6 +109,8 @@ private:
     void ApplyLook();  // look uniforms + aux binding, for both draw modes
     double eta_ = 0;
     double torque_ = 0;
+    double v0_ = 0;
+    int locV0_ = -1;
     unsigned int stepCounter_ = 0;  // completed steps, seeds the phase noise
 
     unsigned int buf_[2] = {0, 0};  // ping-pong state

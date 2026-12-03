@@ -60,6 +60,8 @@ struct Args {
     double eta = 0.0;             // phase noise: initial GUI value and the sweep's
     double torque = 0.0;          // torque drive τ: initial GUI value and the sweep's
     double dt = model::kDt;       // time step: initial GUI value and the sweep's
+    double v0 = 0.0;              // self-propulsion speed: initial GUI value and the sweep's
+    double omega0 = 0.0;          // mean natural frequency: initial GUI value and the sweep's
     bool phasePlot = false;       // dev: start with the (φ, θ) inset on
     bool strip = false;           // dev: start with the strip chart on
     int colorMode = 0, plotType = 0;  // dev: --color 0|1|2, --plot 0|1|2
@@ -118,6 +120,9 @@ Args ParseArgs(int argc, char** argv) {
             if (got == 3) a.sweepJStep = std::fabs(d);
         }
         else if (!std::strcmp(s, "--eta")) a.eta = std::clamp(std::atof(next()), 0.0, model::kEtaMax);
+        else if (!std::strcmp(s, "--v0")) a.v0 = std::clamp(std::atof(next()), -model::kV0Max, model::kV0Max);
+        else if (!std::strcmp(s, "--omega0"))
+            a.omega0 = std::clamp(std::atof(next()), -model::kOmega0Max, model::kOmega0Max);
         else if (!std::strcmp(s, "--dt")) a.dt = std::clamp(std::atof(next()), model::kDtMin, model::kDtMax);
         else if (!std::strcmp(s, "--torque"))
             a.torque = std::clamp(std::atof(next()), -model::kTorqueMax, model::kTorqueMax);
@@ -144,6 +149,9 @@ Args ParseArgs(int argc, char** argv) {
                         "  --eta E           phase noise (0 = the reference model): GUI start value, and the sweeps'\n"
                         "  --dt D            time step (default 0.05, the reference's): GUI start value, and the sweeps'\n"
                         "                    (sweep --steps count at dt 0.05; they scale to keep the same model time)\n"
+                        "  --v0 V            self-propulsion along each particle's phase (chiral particles)\n"
+                        "  --omega0 W        mean natural frequency (matters only with --v0); --sigma S sets the spread\n"
+                        "                    (both: GUI start values, and the sweeps')\n"
                         "  --torque T        torque drive about the COM (0 = the reference model): GUI start value, and the sweeps'\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
@@ -225,7 +233,7 @@ struct SweepRow {
 
 // Run one (J, K) for `steps` steps from the sim's current state, averaging over the last 20%
 // (sampled every 10 steps, like --sanity).
-SweepRow SweepOne(SimCPU& sim, double J, double K, double eta, double torque, double dt, int steps) {
+SweepRow SweepOne(SimCPU& sim, double J, double K, double eta, double torque, double dt, double v0, int steps) {
     const model::Params def;
     const CursorInput noCursor;
     const int avgOver = std::max(1, steps / 5);
@@ -234,7 +242,7 @@ SweepRow SweepOne(SimCPU& sim, double J, double K, double eta, double torque, do
     row.K = K;
     int samples = 0;
     for (int s = 0; s < steps; s++) {
-        sim.step(dt, J, K, def.F, def.R, noCursor, eta, torque);
+        sim.step(dt, J, K, def.F, def.R, noCursor, eta, torque, v0);
         if (s >= steps - avgOver && (s % 10 == 0 || s == steps - 1)) {
             const OrderParams o = sim.orderParams();
             const RotationStats r = sim.rotation();
@@ -278,8 +286,8 @@ int RunSweep(const Args& args) {
                     Ks.front(), Ks.back(), Ks.size());
     else
         std::printf("K sweep: J=%.3f", args.sweepJ);
-    std::printf(", N=%d, sigma=0, eta=%g, torque=%g, dt=%g, %d steps per point (t=%.0f), seed=%llu, %s\n", N, args.eta,
-                args.torque, args.dt, steps, steps * args.dt, (unsigned long long)args.seed,
+    std::printf(", N=%d, sigma=%g, omega0=%g, v0=%g, eta=%g, torque=%g, dt=%g, %d steps per point (t=%.0f), seed=%llu, %s\n", N, args.sigma > 0 ? args.sigma : 0.0,
+                args.omega0, args.v0, args.eta, args.torque, args.dt, steps, steps * args.dt, (unsigned long long)args.seed,
                 args.sweepAdiabatic ? "adiabatic (state carried from the previous K)"
                                     : "fresh start per point (same initial state)");
     std::printf("Averages over the last %d steps. L_abs = mean |l_i|, l_i = (x_i - COM) x (v_i - mean v);\n"
@@ -295,15 +303,15 @@ int RunSweep(const Args& args) {
         for (size_t it; (it = next++) < items;) {
             if (args.sweepAdiabatic) {
                 SimCPU sim(args.seed);
-                sim.init(N, 0.0);
+                sim.init(N, args.sigma > 0 ? args.sigma : 0.0, args.omega0);
                 for (size_t k = 0; k < Ks.size(); k++) {
-                    rows[it * Ks.size() + k] = SweepOne(sim, Js[it], Ks[k], args.eta, args.torque, args.dt, steps);
+                    rows[it * Ks.size() + k] = SweepOne(sim, Js[it], Ks[k], args.eta, args.torque, args.dt, args.v0, steps);
                     std::fprintf(stderr, "\r%zu / %zu", ++done, total);
                 }
             } else {
                 SimCPU sim(args.seed);  // the same initial state for every point
-                sim.init(N, 0.0);
-                rows[it] = SweepOne(sim, Js[it / Ks.size()], Ks[it % Ks.size()], args.eta, args.torque, args.dt, steps);
+                sim.init(N, args.sigma > 0 ? args.sigma : 0.0, args.omega0);
+                rows[it] = SweepOne(sim, Js[it / Ks.size()], Ks[it % Ks.size()], args.eta, args.torque, args.dt, args.v0, steps);
                 std::fprintf(stderr, "\r%zu / %zu", ++done, total);
             }
         }
@@ -485,6 +493,7 @@ int RunValidate(const Args& args) {
         std::vector<float> whole, sliced;
         gpu.SetPhaseNoise(0.05);  // the noise must not depend on how a step is sliced
         gpu.SetTorque(0.3);       // nor the vortex center (the COM summed inside each slice's invocations)
+        gpu.SetPropulsion(0.2);   // nor self-propulsion
         gpu.Upload(init);
         gpu.Step(50, model::kDt, 1.0, -0.75, def.F, def.R, cur);
         gpu.Readback(whole);
@@ -493,10 +502,11 @@ int RunValidate(const Args& args) {
         gpu.Readback(sliced);
         gpu.SetPhaseNoise(0.0);
         gpu.SetTorque(0.0);
+        gpu.SetPropulsion(0.0);
         double maxDiff = 0;
         for (size_t i = 0; i < whole.size(); i++) maxDiff = std::max(maxDiff, (double)std::fabs(whole[i] - sliced[i]));
         sliceOk = maxDiff == 0.0;
-        std::printf("\nsplit steps (300-row slices) vs whole steps, N=1000, 50 steps, eta=0.05, torque=0.3: max diff %.1e  %s\n", maxDiff,
+        std::printf("\nsplit steps (300-row slices) vs whole steps, N=1000, 50 steps, eta=0.05, torque=0.3, v0=0.2: max diff %.1e  %s\n", maxDiff,
                     sliceOk ? "PASS (bit-identical)" : "FAIL");
     }
     allOk = allOk && sliceOk;
@@ -616,6 +626,39 @@ int RunValidate(const Args& args) {
                     nSteps, maxErr, meanErr, have ? got.freq.locked : 0.0, want.locked, freqOk ? "PASS" : "FAIL");
     }
     allOk = allOk && freqOk;
+
+    // Chiral particles: one step with v0 and ω0 + σ spread, CPU vs GPU; and one free particle (CPU), which must
+    // swim a circle of diameter 2·v0/|ω| (forward Euler grows the radius by O((ω dt)²) per step: ~0.1% here).
+    bool chiralOk = true;
+    {
+        const double v0 = 0.4, w0 = 0.3;
+        SimCPU cpu(args.seed + 51);
+        cpu.init(1000, 0.5, w0);
+        cpu.quantizeToFloat();
+        gpu.Upload(cpu);
+        cpu.step(model::kDt, 1.0, -0.5, def.F, def.R, CursorInput{}, 0.0, 0.0, v0);
+        gpu.SetPropulsion(v0);
+        gpu.Step(1, model::kDt, 1.0, -0.5, def.F, def.R, CursorInput{});
+        gpu.SetPropulsion(0.0);
+        std::vector<float> g;
+        gpu.Readback(g);
+        const MaxErr e = Compare(g, cpu);
+
+        SimCPU one(args.seed + 52);
+        one.init(1, 0.0, 0.5);  // ω = 0.5: period 4π
+        const int period = (int)std::lround(kTau / 0.5 / model::kDt);
+        double xmin = 1e9, xmax = -1e9;
+        for (int k = 0; k < period; k++) {
+            one.step(model::kDt, 1.0, 0.0, def.F, def.R, CursorInput{}, 0.0, 0.0, 0.3);
+            xmin = std::min(xmin, one.x()[0]); xmax = std::max(xmax, one.x()[0]);
+        }
+        const double want = 2 * 0.3 / 0.5;
+        const double circleErr = std::fabs((xmax - xmin) / want - 1);
+        chiralOk = e.x < kOneStepTol && e.th < kOneStepTol && circleErr < 0.01;
+        std::printf("chiral v0=%.1f, omega0=%.1f, sigma=0.5, 1 step: max err %.1e; free particle circle diameter %.4f "
+                    "(expect %.4f)  %s\n", v0, w0, std::max(e.x, e.th), xmax - xmin, want, chiralOk ? "PASS" : "FAIL");
+    }
+    allOk = allOk && chiralOk;
 
     // Rewind snapshots: restore must be exact, and re-running from a restored state must
     // reproduce the original trajectory bit for bit (same state + params -> same result).
@@ -856,6 +899,10 @@ int main(int argc, char** argv) {
     ui.P.torque = args.torque;
     ui.P.torqueOn = args.torque != 0;
     ui.P.dt = args.dt;
+    ui.P.v0 = args.v0;
+    ui.P.v0On = args.v0 != 0;
+    ui.P.omega0 = args.omega0;
+    ui.P.omega0On = args.omega0 != 0;
     ui.P.dtOn = args.dt != model::kDt;
     ui.phasePlot = args.phasePlot;
     ui.strip = args.strip;
@@ -877,6 +924,7 @@ int main(int argc, char** argv) {
     // Co-rotating frame (view only): angle α of the live state, integrated from the measured Ω = L / I
     // in model time (frozen while paused). Each snapshot keeps its α, so rewinding shows it as it was.
     double frameAngle = 0;
+    double appliedOmega0 = 0;       // ω0 the current ω were drawn / shifted with
     double plotRMax = 2.0;          // radius axis of the |x − COM| vs ω plot (smoothed)
     std::vector<double> histAngle;  // α per history slot
     std::vector<double> histTime;   // model time per history slot (dt can change mid-run)
@@ -926,7 +974,8 @@ int main(int argc, char** argv) {
     };
 
     auto init = [&]() {
-        sim.init((int)ui.P.N, ui.P.S);
+        sim.init((int)ui.P.N, ui.P.S, ui.P.Omega0Eff());
+        appliedOmega0 = ui.P.Omega0Eff();
         if (useGpu) gpu.Upload(sim);
         camX = 0; camY = 0;
         frameAngle = 0;
@@ -1085,6 +1134,15 @@ int main(int argc, char** argv) {
             toastUntil = GetTime() + kToastSeconds;
         }
 
+        // Mean natural frequency ω0 changed: shift every ω, keeping the draws. Snapshots carry ω, so the
+        // history restarts (as for σ).
+        if (ui.P.Omega0Eff() != appliedOmega0) {
+            sim.shiftFreqs(ui.P.Omega0Eff() - appliedOmega0);
+            appliedOmega0 = ui.P.Omega0Eff();
+            if (useGpu) gpu.SetOmega(sim.omega());
+            resetHistory();
+        }
+
         // --- simulate ---
         if (!ui.paused && !reviewing) {
             if (histPos > 0) {  // resuming from an earlier point: its old future is discarded
@@ -1104,13 +1162,14 @@ int main(int argc, char** argv) {
                 // (adaptive substeps) so the frame rate holds while the simulation slows down.
                 gpu.SetPhaseNoise(ui.P.EtaEff());
                 gpu.SetTorque(ui.P.TorqueEff());
+                gpu.SetPropulsion(ui.P.V0Eff());
                 lastSteps = gpu.Advance(want, model::kStepBudgetMs, dt, ui.P.J, ui.P.K, ui.P.F,
                                         ui.P.R, cursor);
             } else {
                 const double t0 = NowMs();
                 lastSteps = 0;
                 for (int k = 0; k < want; k++) {
-                    sim.step(dt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor, ui.P.EtaEff(), ui.P.TorqueEff());
+                    sim.step(dt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor, ui.P.EtaEff(), ui.P.TorqueEff(), ui.P.V0Eff());
                     lastSteps++;
                     if (NowMs() - t0 > model::kStepBudgetMs) break;
                 }
@@ -1294,6 +1353,8 @@ int main(int argc, char** argv) {
         hud.eta = ui.P.EtaEff();
         hud.torque = ui.P.TorqueEff();
         hud.dt = ui.P.DtEff();
+        hud.v0 = ui.P.V0Eff();
+        hud.omega0 = ui.P.Omega0Eff();
         hud.frameOn = ui.frameOn;
         hud.frameOmega = omegaNow;
         if (GetTime() < toastUntil) UiToast({0, 0, (float)W, (float)H}, toast.c_str());
@@ -1341,7 +1402,8 @@ int main(int argc, char** argv) {
         if (act.reinit || act.reset) {
             init();
         } else if (act.refreq || keySigma) {
-            sim.setFreqs(ui.P.S);  // draws new ω (and, in CPU mode, applies it)
+            sim.setFreqs(ui.P.S, ui.P.Omega0Eff());  // draws new ω (and, in CPU mode, applies it)
+            appliedOmega0 = ui.P.Omega0Eff();
             if (useGpu) gpu.SetOmega(sim.omega());
             // Snapshots carry ω, so restoring across a σ change would bring the old ω back: restart.
             resetHistory();

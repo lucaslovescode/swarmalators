@@ -77,6 +77,15 @@ constexpr double kTorqueMax = 1.0;
 constexpr double kTorqueStep = 0.01;
 constexpr double kTorqueCore = 0.2;  // c: vortex core radius, world units
 
+// --- chiral particles (addition, user request): phase-steered self-propulsion, opt-in ---
+//   ẋ_i += v0 · (cos θ_i, sin θ_i),   ω_i = ω0 + σ·N(0,1)
+// Each particle swims along its phase direction, so alone it circles with radius v0/|ω_i|, handedness
+// sign(ω_i): the chirality comes from the frequencies. With v0 = 0, ω0 changes nothing physical (the pair terms
+// only see phase differences), so v0 = ω0 = 0 is the reference model. Momentum is no longer conserved:
+// Σ ẋ = v0·N·⟨e^{iθ}⟩, so a synchronized swarm swims; and v0 Σ (x − COM) × e^{iθ} is a self-generated torque.
+constexpr double kV0Max = 1.0, kV0Step = 0.01;
+constexpr double kOmega0Max = 2.0, kOmega0Step = 0.01;
+
 // --- time step dt (addition, user request): opt-in, kDt (the reference's) by default ---
 // For checking that a pattern is physics and not forward-Euler error (large J or K). Model time per frame
 // stays 5·Speed·kDt, so a smaller dt takes more steps per frame (within the 12 ms budget).
@@ -127,6 +136,12 @@ struct Params {
     double dt = kDt;   // time step (addition, user request; see kDtMin)
     bool dtOn = false;
     double DtEff() const { return dtOn ? dt : kDt; }
+    double v0 = 0.0;      // self-propulsion speed (addition, user request; see kV0Max)
+    bool v0On = false;
+    double V0Eff() const { return v0On ? v0 : 0.0; }
+    double omega0 = 0.0;  // mean natural frequency
+    bool omega0On = false;
+    double Omega0Eff() const { return omega0On ? omega0 : 0.0; }
 };
 
 struct Preset { const char* name; double J, K; };

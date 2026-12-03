@@ -142,6 +142,18 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
 - GPU: `step.comp` sums Σx_j in its tile loop (only when τ ≠ 0), same order in every invocation, so split steps
   stay bit-identical. `--validate` checks 1 step vs the CPU, L_net against the formula, and the split path.
 
+## Chiral particles (addition, user request: opt-in model change, v0 = ω0 = 0 = the reference)
+
+- `ẋ_i += v0 · (cos θ_i, sin θ_i)` (start-of-step θ) and `ω_i = ω0 + σ·N(0,1)`. A lone particle swims a circle of
+  radius v0/|ω_i|, handedness sign(ω_i): chirality comes from the frequencies, no new state. With v0 = 0, ω0 is
+  physically irrelevant (pair terms see only phase differences). Momentum is not conserved (Σ ẋ = v0·N·⟨e^{iθ}⟩: a
+  synced swarm swims) and v0 Σ (x − COM) × e^{iθ} is a self-generated torque.
+- Menu → Model: "Self-propulsion v0" (−1..1) and "Mean frequency ω0" (−2..2), checked = on. Changing ω0 shifts every
+  ω (`SimCPU::shiftFreqs`, keeps the draws) and restarts the history, like σ. Saved sets: optional fields 11–12.
+  `--v0`, `--omega0` (GUI start values and sweeps; sweeps also take `--sigma`).
+- `--validate`: 1 step with v0, ω0, σ vs the CPU; split steps with v0 bit-identical; a free particle's circle
+  diameter 2·v0/|ω| within 1%.
+
 ## Time step dt (addition, user request: opt-in, 0.05 = the reference)
 
 - Menu → Model → "Time step dt" (0.005–0.1, step 0.005); unchecked = 0.05. Model time per frame stays 5·Speed·0.05,

@@ -15,7 +15,7 @@ double SimCPU::uniform() {
     return std::uniform_real_distribution<double>(0.0, 1.0)(rng_);
 }
 
-void SimCPU::init(int N, double sigma) {
+void SimCPU::init(int N, double sigma, double omega0) {
     n_ = N;
     x_.assign(N, 0); y_.assign(N, 0); th_.assign(N, 0); w_.assign(N, 0);
     vx_.assign(N, 0); vy_.assign(N, 0); cs_.assign(N, 0); sn_.assign(N, 0); dth_.assign(N, 0);
@@ -26,21 +26,26 @@ void SimCPU::init(int N, double sigma) {
         y_[i] = (uniform() * 2 - 1) * model::kInitHalfWidth;
         th_[i] = uniform() * kTau;
     }
-    setFreqs(sigma);
+    setFreqs(sigma, omega0);
 }
 
-void SimCPU::setFreqs(double sigma) {
+void SimCPU::shiftFreqs(double delta) {
+    for (double& w : w_) w += delta;
+    for (double& r : rate_) r += delta;
+}
+
+void SimCPU::setFreqs(double sigma, double omega0) {
     for (int i = 0; i < n_; i++) {
         // Box–Muller, exactly as the reference
         const double u = uniform(), v = uniform();
         const double g = std::sqrt(-2 * std::log(u + model::kGaussEps)) * std::cos(kTau * v);
-        w_[i] = g * sigma;
+        w_[i] = g * sigma + omega0;
     }
     rate_ = w_;  // the smoothed θ̇ starts at ω
 }
 
 void SimCPU::step(double dt, double J, double K, double F, double R, const CursorInput& cursor, double eta,
-                  double torque) {
+                  double torque, double v0) {
     const int N = n_;
     const double invN = 1.0 / N;
     std::fill(vx_.begin(), vx_.end(), 0.0);
@@ -85,6 +90,7 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
                 ux += dx / r * m; uy += dy / r * m;
             }
         }
+        if (v0 != 0) { ux += v0 * cs_[i]; uy += v0 * sn_[i]; }  // self-propulsion along the phase
         ox_[i] = x_[i]; oy_[i] = y_[i];
         if (torque != 0) {
             // Vortex: velocity w·ẑ×d with w = τ/(r² + c²); moved by an exact rotation of d by w·dt.

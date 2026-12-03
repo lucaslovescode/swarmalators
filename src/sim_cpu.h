@@ -37,13 +37,16 @@ public:
     explicit SimCPU(uint64_t seed);
 
     // Re-initialize N agents: positions ~ U(-1.5, 1.5)², θ ~ U(0, 2π), then draw ω.
-    void init(int N, double sigma);
+    void init(int N, double sigma, double omega0 = 0.0);
     // Re-draw ω ~ σ·N(0,1) without touching positions or phases.
-    void setFreqs(double sigma);
+    // ω_i = omega0 + σ·N(0,1) (omega0: addition, model::kV0Max comment; 0 = the reference).
+    void setFreqs(double sigma, double omega0 = 0.0);
+    // Add delta to every ω (and the smoothed θ̇): a change of ω0 that keeps the random draws.
+    void shiftFreqs(double delta);
     // One forward-Euler step; with eta > 0, Euler–Maruyama phase noise (model::kEtaMax comment);
     // with torque != 0, the vortex drive about the COM (model::kTorqueMax comment).
     void step(double dt, double J, double K, double F, double R, const CursorInput& cursor, double eta = 0.0,
-              double torque = 0.0);
+              double torque = 0.0, double v0 = 0.0);
 
     // Full state as 4·N doubles (x, y, θ, ω per agent), for rewind snapshots.
     void getState(double* out) const;

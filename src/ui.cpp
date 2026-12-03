@@ -353,6 +353,8 @@ void IncludeInRanges(const model::Params& P) {
 }
 constexpr Range kRangeS = {0, 2, 0.01};
 constexpr Range kRangeEta = {0, model::kEtaMax, model::kEtaStep};  // addition: phase noise
+constexpr Range kRangeV0 = {-model::kV0Max, model::kV0Max, model::kV0Step};  // addition: self-propulsion
+constexpr Range kRangeOmega0 = {-model::kOmega0Max, model::kOmega0Max, model::kOmega0Step};  // addition: mean ω
 constexpr Range kRangeDt = {model::kDtMin, model::kDtMax, model::kDtStep};  // addition: time step
 constexpr Range kRangeTorque = {-model::kTorqueMax, model::kTorqueMax, model::kTorqueStep};  // addition: torque
 
@@ -492,6 +494,8 @@ void SavedGroup(float x, float& y, float w, UiState& s, UiActions& act) {
             if (P.EtaEff() > 0) name += TextFormat("  η %.3f", P.EtaEff());
             if (P.TorqueEff() != 0) name += TextFormat("  τ %+.2f", P.TorqueEff());
             if (P.DtEff() != model::kDt) name += TextFormat("  dt %.3f", P.DtEff());
+            if (P.V0Eff() != 0) name += TextFormat("  v0 %.2f", P.V0Eff());
+            if (P.Omega0Eff() != 0) name += TextFormat("  ω0 %+.2f", P.Omega0Eff());
         }
         bool replaced = false;
         for (auto& e : s.saved)
@@ -849,6 +853,14 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         full.push_back({"  locked ", m, pal::muted});
         full.push_back({TextFormat("%.2f", h.locked), m, pal::fg});
     }
+    if (h.v0 != 0) {
+        full.push_back({"  v0 ", m, pal::muted});
+        full.push_back({TextFormat("%.2f", h.v0), m, pal::fg});
+    }
+    if (h.omega0 != 0) {
+        full.push_back({"  ω0 ", m, pal::muted});
+        full.push_back({TextFormat("%+.2f", h.omega0), m, pal::fg});
+    }
     if (h.dt != model::kDt) {
         full.push_back({"  dt ", m, pal::muted});
         full.push_back({TextFormat("%.3f", h.dt), m, pal::fg});
@@ -943,7 +955,7 @@ bool CheckRow(float x, float& y, const char* label, bool& on) {
 Rectangle UiMenuRect() { return gMenuBlock; }
 
 bool UiMenuActive(const UiState& s) {
-    return s.ramp.running || s.P.etaOn || s.P.torqueOn || s.P.dtOn || s.frameOn || gCustomRanges;
+    return s.ramp.running || s.P.v0On || s.P.omega0On || s.P.etaOn || s.P.torqueOn || s.P.dtOn || s.frameOn || gCustomRanges;
 }
 
 void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaValid) {
@@ -993,6 +1005,15 @@ void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaVali
         y += Px(kMenuItemGap);
         if (P.dtOn) SliderCtrl(x, y, w, "Time step dt", P.dt, kRangeDt.mn, kRangeDt.mx, kRangeDt.step, 3, true, &P.dtOn);
         else CheckRow(x, y, "Time step dt (0.05)", P.dtOn);
+        y += Px(kMenuItemGap);
+        // Chiral particles: swim along the phase direction; circle radius v0/|ω|, handedness sign(ω)
+        if (P.v0On) SliderCtrl(x, y, w, "Self-propulsion v0", P.v0, kRangeV0.mn, kRangeV0.mx, kRangeV0.step, 2, true, &P.v0On);
+        else CheckRow(x, y, "Self-propulsion v0 (chiral)", P.v0On);
+        y += Px(kMenuItemGap);
+        if (P.omega0On)
+            SliderCtrl(x, y, w, "Mean frequency ω0", P.omega0, kRangeOmega0.mn, kRangeOmega0.mx, kRangeOmega0.step, 2, true,
+                       &P.omega0On);
+        else CheckRow(x, y, "Mean frequency ω0", P.omega0On);
     } else if (gMenuTab == 1) {
         auto choice = [&](const char* label, const char* const* names, int n, int& v) {
             Text(F.body13, label, x, y + Px(1), pal::fg);

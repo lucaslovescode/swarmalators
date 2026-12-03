@@ -121,6 +121,7 @@ bool SimGPU::Load() {
     rlocMotion_ = rlGetLocationUniform(reduceProg_, "uMotion");
     rlocLockTol_ = rlGetLocationUniform(reduceProg_, "uLockTol");
     locFreqAlpha_ = rlGetLocationUniform(stepProg_, "uFreqAlpha");
+    locV0_ = rlGetLocationUniform(stepProg_, "uV0");
     dlocCam_ = rlGetLocationUniform(drawProg_, "uCam");
     dlocScale_ = rlGetLocationUniform(drawProg_, "uScale");
     dlocView_ = rlGetLocationUniform(drawProg_, "uView");
@@ -241,6 +242,8 @@ int SimGPU::RunRows(long long rows, double dt, double J, double K, double F, dou
     rlSetUniform(locFreqAlpha_, &alpha, RL_SHADER_UNIFORM_FLOAT, 1);
     const float torque = (float)torque_, core2 = (float)(model::kTorqueCore * model::kTorqueCore);
     rlSetUniform(locTorque_, &torque, RL_SHADER_UNIFORM_FLOAT, 1);
+    const float v0 = (float)v0_;
+    rlSetUniform(locV0_, &v0, RL_SHADER_UNIFORM_FLOAT, 1);
     rlSetUniform(locTorqueCore2_, &core2, RL_SHADER_UNIFORM_FLOAT, 1);
     int completed = 0;
     long long left = rows;

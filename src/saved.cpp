@@ -5,7 +5,7 @@
 #include <cstdlib>
 
 namespace {
-const char* kHeader = "# Swarmalator Field saved parameters: name<TAB>J K sigma F R N speed eta torque dt";
+const char* kHeader = "# Swarmalator Field saved parameters: name<TAB>J K sigma F R N speed eta torque dt v0 omega0";
 }
 
 std::vector<SavedParams> LoadSavedParams(const std::string& path) {
@@ -21,9 +21,9 @@ std::vector<SavedParams> LoadSavedParams(const std::string& path) {
         if (tab == 0 || tab == std::string::npos) continue;
         SavedParams e;
         e.name = s.substr(0, tab).substr(0, kSavedNameMax);
-        // J K σ F R N speed, then optional fields older files don't have: η, τ, dt
-        constexpr int kRequired = 7, kMax = 10;
-        double v[kMax] = {0, 0, 0, 0, 0, 0, 0, 0, 0, model::kDt};
+        // J K σ F R N speed, then optional fields older files don't have: η, τ, dt, v0, ω0
+        constexpr int kRequired = 7, kMax = 12;
+        double v[kMax] = {0, 0, 0, 0, 0, 0, 0, 0, 0, model::kDt, 0, 0};
         const char* p = s.c_str() + tab + 1;
         int k = 0;
         for (; k < kMax; k++) {
@@ -41,6 +41,10 @@ std::vector<SavedParams> LoadSavedParams(const std::string& path) {
         e.P.etaOn = e.P.eta > 0;
         e.P.torqueOn = e.P.torque != 0;
         e.P.dtOn = e.P.dt != model::kDt;
+        e.P.v0 = std::clamp(v[10], -model::kV0Max, model::kV0Max);
+        e.P.v0On = e.P.v0 != 0;
+        e.P.omega0 = std::clamp(v[11], -model::kOmega0Max, model::kOmega0Max);
+        e.P.omega0On = e.P.omega0 != 0;
         out.push_back(e);
     }
     std::fclose(f);
@@ -55,9 +59,9 @@ bool WriteSavedParams(const std::string& path, const std::vector<SavedParams>& l
     bool ok = std::fprintf(f, "%s\n", kHeader) > 0;
     for (const auto& e : list) {
         const auto& P = e.P;
-        ok = ok && std::fprintf(f, "%s\t%.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g\n",
+        ok = ok && std::fprintf(f, "%s\t%.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g\n",
                                 e.name.c_str(), P.J, P.K, P.S, P.F, P.R, P.N, P.V, P.EtaEff(), P.TorqueEff(),
-                                P.DtEff()) > 0;
+                                P.DtEff(), P.V0Eff(), P.Omega0Eff()) > 0;
     }
     ok = (std::fclose(f) == 0) && ok;
     if (!ok) { std::remove(tmp.c_str()); return false; }
