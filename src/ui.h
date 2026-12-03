@@ -21,6 +21,8 @@ struct UiState {
     bool paused = false;
     bool trails = false;
     bool phasePlot = false;  // (φ, θ) inset (addition, user request)
+    // co-rotating frame (addition, user request; view only): the view turns at the swarm's Ω = L / I
+    bool frameOn = false;
     int nMax = model::kNMaxGpu;  // N slider max (kNMaxCpu in --cpu mode)
     // rewind (set by main each frame)
     int histCount = 0;     // snapshots available
@@ -51,6 +53,9 @@ struct HudValues {
     double Labs = 0, Lnet = 0;
     double zoom = 1;     // shown when ≠ 1 (live, not on the 10-frame refresh)
     double eta = 0;      // phase noise, shown when > 0 (it changes the model)
+    double torque = 0;   // torque drive τ; when != 0 the HUD shows L and τ
+    bool frameOn = false;  // co-rotating frame: shows its Ω
+    double frameOmega = 0;
     // performance line (Phase 4), refreshed with the rest
     double fps = 0, stepsPerFrame = 0, stepMs = 0;
     bool gpu = true;
@@ -65,7 +70,11 @@ int UiPanelWidth();            // 300 CSS px × scale
 void UiUnload();
 UiActions UiPanel(Rectangle area, UiState& s);
 void UiHud(Rectangle canvas, const HudValues& h);
-void UiToast(Rectangle canvas, const char* msg);  // small status box, top-left of the canvas
+void UiToast(Rectangle canvas, const char* msg);  // small status box, top-left of the canvas (below Menu)
+// "Menu" button + dropdown at the top-left of the canvas (addition, user request): checkable phase noise η,
+// torque τ (checked = on, with its slider), co-rotating frame (shows frameOmega = L / I) and custom J, K ranges.
+void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaValid);
+Rectangle UiMenuRect();  // the button and open dropdown in screen px: not canvas (last frame)
 // (φ, θ) phase-plot inset, top-right of the canvas: draws the frame and axes, returns the plot area
 // the particles go in (φ = 0 → 2π left to right, θ = 0 → 2π bottom to top).
 Rectangle UiPhasePlotFrame(Rectangle canvas);

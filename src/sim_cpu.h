@@ -23,6 +23,9 @@ struct OrderParams {
 struct RotationStats {
     bool valid = false;
     double Labs = 0, Lnet = 0;
+    double I = 0;  // moment of inertia per particle, mean |x0 − COM0|²
+    // Mean angular velocity of the swarm: the rigid rotation with the same L, Ω = L / I (rad per unit time).
+    double Omega() const { return I > 0 ? Lnet / I : 0.0; }
 };
 
 class SimCPU {
@@ -33,8 +36,10 @@ public:
     void init(int N, double sigma);
     // Re-draw ω ~ σ·N(0,1) without touching positions or phases.
     void setFreqs(double sigma);
-    // One forward-Euler step; with eta > 0, Euler–Maruyama phase noise (model::kEtaMax comment).
-    void step(double dt, double J, double K, double F, double R, const CursorInput& cursor, double eta = 0.0);
+    // One forward-Euler step; with eta > 0, Euler–Maruyama phase noise (model::kEtaMax comment);
+    // with torque != 0, the vortex drive about the COM (model::kTorqueMax comment).
+    void step(double dt, double J, double K, double F, double R, const CursorInput& cursor, double eta = 0.0,
+              double torque = 0.0);
 
     // Full state as 4·N doubles (x, y, θ, ω per agent), for rewind snapshots.
     void getState(double* out) const;

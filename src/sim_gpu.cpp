@@ -112,6 +112,8 @@ bool SimGPU::Load() {
     locRowEnd_ = rlGetLocationUniform(stepProg_, "uRowEnd");
     locNoise_ = rlGetLocationUniform(stepProg_, "uNoise");
     locNoiseSeed_ = rlGetLocationUniform(stepProg_, "uNoiseSeed");
+    locTorque_ = rlGetLocationUniform(stepProg_, "uTorque");
+    locTorqueCore2_ = rlGetLocationUniform(stepProg_, "uTorqueCore2");
     rlocN_ = rlGetLocationUniform(reduceProg_, "uN");
     rlocPass_ = rlGetLocationUniform(reduceProg_, "uPass");
     rlocGroups_ = rlGetLocationUniform(reduceProg_, "uGroups");
@@ -122,6 +124,7 @@ bool SimGPU::Load() {
     dlocRadius_ = rlGetLocationUniform(drawProg_, "uRadius");
     dlocMode_ = rlGetLocationUniform(drawProg_, "uMode");
     dlocRect_ = rlGetLocationUniform(drawProg_, "uRect");
+    dlocFrame_ = rlGetLocationUniform(drawProg_, "uFrame");
 
     vao_ = rlLoadVertexArray();  // empty VAO: core profile needs one bound to draw
     for (auto& s : ring_) s.result = rlLoadShaderBuffer(kResultVec4 * 4 * sizeof(float), nullptr, RL_DYNAMIC_READ);
@@ -216,6 +219,9 @@ int SimGPU::RunRows(long long rows, double dt, double J, double K, double F, dou
     rlSetUniform(locCursorOn_, &on, RL_SHADER_UNIFORM_INT, 1);
     const float noise = eta_ > 0 ? (float)(eta_ * std::sqrt(dt)) : 0.0f;  // Euler–Maruyama: η·sqrt(dt)
     rlSetUniform(locNoise_, &noise, RL_SHADER_UNIFORM_FLOAT, 1);
+    const float torque = (float)torque_, core2 = (float)(model::kTorqueCore * model::kTorqueCore);
+    rlSetUniform(locTorque_, &torque, RL_SHADER_UNIFORM_FLOAT, 1);
+    rlSetUniform(locTorqueCore2_, &core2, RL_SHADER_UNIFORM_FLOAT, 1);
     int completed = 0;
     long long left = rows;
     while (left > 0) {
@@ -348,6 +354,7 @@ bool SimGPU::Stats(GpuStats& out) {
         stats_.rot.valid = r[14] != 0.0f;
         stats_.rot.Lnet = r[10];
         stats_.rot.Labs = r[11];
+        stats_.rot.I = r[15];
         statsValid_ = true;
         break;
     }
@@ -355,7 +362,7 @@ bool SimGPU::Stats(GpuStats& out) {
     return statsValid_;
 }
 
-void SimGPU::Draw(double camX, double camY, double scale, int W, int H, double radiusPx) {
+void SimGPU::Draw(double camX, double camY, double scale, int W, int H, double radiusPx, double frameAngle) {
     if (!drawProg_ || n_ == 0) return;
     rlDrawRenderBatchActive();  // flush raylib's queued 2D draws (e.g. the trail fade) first
     rlEnableShader(drawProg_);
@@ -367,7 +374,9 @@ void SimGPU::Draw(double camX, double camY, double scale, int W, int H, double r
     rlSetUniform(dlocView_, view, RL_SHADER_UNIFORM_VEC2, 1);
     rlSetUniform(dlocRadius_, &fr, RL_SHADER_UNIFORM_FLOAT, 1);
     const int mode = 0;
+    const float fa = (float)frameAngle;
     rlSetUniform(dlocMode_, &mode, RL_SHADER_UNIFORM_INT, 1);
+    rlSetUniform(dlocFrame_, &fa, RL_SHADER_UNIFORM_FLOAT, 1);
     rlBindShaderBuffer(buf_[cur_], 0);
     rlEnableVertexArray(vao_);
     rlDisableBackfaceCulling();  // quad winding flips with the y-down mapping
@@ -378,7 +387,7 @@ void SimGPU::Draw(double camX, double camY, double scale, int W, int H, double r
 }
 
 void SimGPU::DrawPhasePlot(double comX, double comY, float x, float y, float w, float h, int W, int H,
-                           double radiusPx) {
+                           double radiusPx, double frameAngle) {
     if (!drawProg_ || n_ == 0) return;
     rlDrawRenderBatchActive();  // the inset frame drawn by the UI goes first
     rlEnableShader(drawProg_);
@@ -393,6 +402,8 @@ void SimGPU::DrawPhasePlot(double comX, double comY, float x, float y, float w, 
     rlSetUniform(dlocRadius_, &fr, RL_SHADER_UNIFORM_FLOAT, 1);
     rlSetUniform(dlocMode_, &mode, RL_SHADER_UNIFORM_INT, 1);
     rlSetUniform(dlocRect_, rect, RL_SHADER_UNIFORM_VEC4, 1);
+    const float fa = (float)frameAngle;
+    rlSetUniform(dlocFrame_, &fa, RL_SHADER_UNIFORM_FLOAT, 1);
     rlBindShaderBuffer(buf_[cur_], 0);
     rlEnableVertexArray(vao_);
     rlDisableBackfaceCulling();

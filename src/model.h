@@ -64,6 +64,23 @@ constexpr double kZoomMax = 10.0;
 constexpr double kEtaMax = 0.5;
 constexpr double kEtaStep = 0.005;
 
+// --- torque drive τ (addition, not in the reference: user request) ---
+// Opt-in, off by default. Every particle feels the same external torque τ about the center of mass
+// of the step's start positions: a softened point vortex,
+//   ẋ_i += τ · ẑ×d_i / (|d_i|² + c²),   d_i = x_i − COM,
+// so each particle's angular momentum d × ẋ gains τ·r²/(r² + c²) ≈ τ and the net L ≈ τ (the pair
+// terms add exactly 0). A rigid rotation (ẋ += Ω ẑ×d) would only be a frame change, since the pair
+// forces are rotation invariant; the vortex is differential (inner particles turn faster), so it shears.
+// The vortex part is integrated exactly (a rotation of d about the COM by τ·dt/(r² + c²)) instead of
+// with forward Euler, which would push particles outward by ~u²dt/2r per step.
+constexpr double kTorqueMax = 1.0;
+constexpr double kTorqueStep = 0.01;
+constexpr double kTorqueCore = 0.2;  // c: vortex core radius, world units
+
+// --- J / K slider bounds (addition, user request): editable in the panel, up to ±this ---
+// Large J or K make the forward-Euler step with dt = 0.05 coarse (|J|·dt, |K|·dt·⟨1/r⟩ per step).
+constexpr double kCouplingBoundMax = 10.0;
+
 // --- (φ, θ) phase plot (addition, user request): inset over the canvas, top-right ---
 constexpr float kPhasePlotPx = 240.f;     // CSS px square (× UI scale)
 constexpr float kPhasePlotMargin = 16.f;  // CSS px from the canvas edges
@@ -79,6 +96,12 @@ struct Params {
     double N = 400;    // swarmalators
     double V = 1.0;    // speed
     double eta = 0.0;  // phase noise (addition, user request; 0 = the reference model, see kEtaMax)
+    double torque = 0.0;  // torque drive τ (addition, user request; 0 = the reference model, see kTorqueMax)
+    // On/off switches for η and τ (addition, user request): off keeps the slider value but applies 0.
+    bool etaOn = false;
+    bool torqueOn = false;
+    double EtaEff() const { return etaOn ? eta : 0.0; }
+    double TorqueEff() const { return torqueOn ? torque : 0.0; }
 };
 
 struct Preset { const char* name; double J, K; };
@@ -86,7 +109,7 @@ constexpr Preset kPresets[] = {
     {"Static sync", 0.1, 1.0},
     {"Static async", 0.1, -1.0},
     {"Phase wave", 1.0, 0.0},
-    {"Splintered wave", 1.0, -0.5},
+    {"Splintered wave", 1.0, -0.2},  // deviation (user decision): the reference has K = −0.5
     {"Active wave", 1.0, -0.75},
     {"Clumping", -0.5, 0.2},
 };

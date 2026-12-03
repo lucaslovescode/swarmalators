@@ -67,7 +67,7 @@ Texture2D MakeDiscTexture() {
 
 const char* kAllText =
     " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz"
-    "{|}~ θσΣΔωφπη·→←−±≈ẋ×–…“”";
+    "{|}~ θσΣΔωφπητΩ▴▾·→←−±≈ẋ×–…“”";
 
 Font LoadUiFont(const char* file, int size) {
     const EmbeddedFile* ef = FindEmbedded(TextFormat("assets/fonts/%s", file));
@@ -333,10 +333,27 @@ bool LogNSlider(float x, float& y, float w, double& N, int nMax) {
 // Slider ranges/steps from the reference <input type=range>, shared by the sliders, their − / +
 // buttons and the keyboard shortcuts.
 struct Range { double mn, mx, step; };
-constexpr Range kRangeJ = {-1, 1, 0.01};
-constexpr Range kRangeK = {-1.5, 1.5, 0.01};
+constexpr Range kRefRangeJ = {-1, 1, 0.01};
+constexpr Range kRefRangeK = {-1.5, 1.5, 0.01};
+// J / K slider bounds: the reference's by default, editable under "Ranges" (addition, user request)
+Range gRangeJ = kRefRangeJ;
+Range gRangeK = kRefRangeK;
+bool gCustomRanges = false;  // off: the reference's bounds apply (gRangeJ / gRangeK keep the custom ones)
+struct BoundBox { char buf[16] = ""; bool edit = false; };
+BoundBox gBound[4];  // J min, J max, K min, K max
+// Widen the J / K bounds to include the current values (after loading a preset or saved set).
+Range RangeJ() { return gCustomRanges ? gRangeJ : kRefRangeJ; }
+Range RangeK() { return gCustomRanges ? gRangeK : kRefRangeK; }
+void IncludeInRanges(const model::Params& P) {
+    const Range j = RangeJ(), k = RangeK();
+    if (P.J >= j.mn && P.J <= j.mx && P.K >= k.mn && P.K <= k.mx) return;
+    gCustomRanges = true;  // outside the bounds in use: switch to custom ones, widened to include it
+    gRangeJ.mn = std::min(gRangeJ.mn, P.J); gRangeJ.mx = std::max(gRangeJ.mx, P.J);
+    gRangeK.mn = std::min(gRangeK.mn, P.K); gRangeK.mx = std::max(gRangeK.mx, P.K);
+}
 constexpr Range kRangeS = {0, 2, 0.01};
 constexpr Range kRangeEta = {0, model::kEtaMax, model::kEtaStep};  // addition: phase noise
+constexpr Range kRangeTorque = {-model::kTorqueMax, model::kTorqueMax, model::kTorqueStep};  // addition: torque
 
 // History scrub slider: left = oldest snapshot, right = live. Sets act.scrubTo / act.scrubbing.
 void HistorySlider(float x, float& y, float w, const UiState& s, UiActions& act) {
@@ -369,12 +386,28 @@ void HistorySlider(float x, float& y, float w, const UiState& s, UiActions& act)
 }
 
 // .ctrl: label + value on one row, slider underneath. With `stepper`, − / + buttons next to the
-// value nudge it by one `step`. Returns true when the value changed.
+// value nudge it by one `step`. With `enabled`, a checkbox before the label switches the control
+// on / off (off: drawn muted; moving the slider turns it on). Returns true when the value changed.
 bool SliderCtrl(float x, float& y, float w, const char* label, double& v, double mn, double mx,
-                double step, int decimals, bool stepper = false) {
-    Text(F.body13, label, x, y + Px(1), pal::fg);
+                double step, int decimals, bool stepper = false, bool* enabled = nullptr) {
+    float lx = x;
+    if (enabled) {
+        const float bs = Px(12);
+        const Rectangle box = {x, y + (Px(kCtrlLabelH) - bs) / 2, bs, bs};
+        const Rectangle hit = {x, y, bs + Px(6) + TextW(F.body13, label), Px(kCtrlLabelH)};
+        const bool hover = CheckCollisionPointRec(GetMousePosition(), hit);
+        if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) *enabled = !*enabled;
+        DrawRectangleRoundedLinesEx(box, 0.25f, 4, 1, *enabled || hover ? pal::accent : pal::muted);
+        if (*enabled) {
+            const float in = Px(3);
+            DrawRectangleRounded({box.x + in, box.y + in, bs - 2 * in, bs - 2 * in}, 0.25f, 4, pal::accent);
+        }
+        lx = x + bs + Px(6);
+    }
+    const bool nowOn = !enabled || *enabled;
+    Text(F.body13, label, lx, y + Px(1), nowOn ? pal::fg : pal::muted);
     const char* out = TextFormat("%.*f", decimals, v);
-    Text(F.mono12, out, x + w - TextW(F.mono12, out), y + Px(2), pal::accent);
+    Text(F.mono12, out, x + w - TextW(F.mono12, out), y + Px(2), nowOn ? pal::accent : pal::muted);
     bool stepped = false;
     if (stepper) {
         // Fixed slot for the value text so the buttons don't shift as its width changes
@@ -402,17 +435,19 @@ bool SliderCtrl(float x, float& y, float w, const char* label, double& v, double
     bool changed = (fv != (float)v) && std::fabs(nv - v) > step * 0.5;
     if (changed) v = nv;
     if (stepped) changed = true;
+    if (changed && enabled) *enabled = true;
+    const Color ac = (!enabled || *enabled) ? pal::accent : pal::muted;
 
     // Draw like a range input with accent-color: track, filled part, round thumb.
-    const float f = (float)((v - mn) / (mx - mn));
+    const float f = std::clamp((float)((v - mn) / (mx - mn)), 0.f, 1.f);
     const float tx0 = x + Px(kThumbR), tx1 = x + w - Px(kThumbR), cy = y + Px(kSliderH) / 2;
     const float tx = tx0 + f * (tx1 - tx0);
     const bool hover = CheckCollisionPointRec(GetMousePosition(), r);
     DrawRectangleRounded({x, cy - Px(kTrackH) / 2, w, Px(kTrackH)}, 1.0f, 6, pal::line);
-    DrawRectangleRounded({x, cy - Px(kTrackH) / 2, tx - x, Px(kTrackH)}, 1.0f, 6, pal::accent);
+    DrawRectangleRounded({x, cy - Px(kTrackH) / 2, tx - x, Px(kTrackH)}, 1.0f, 6, ac);
     const float tr = Px(kThumbR) + (hover ? 1.0f : 0.0f);
     DrawTexturePro(gDisc, {0, 0, (float)gDisc.width, (float)gDisc.height}, {tx - tr, cy - tr, 2 * tr, 2 * tr},
-                   {0, 0}, 0, pal::accent);
+                   {0, 0}, 0, ac);
     y += Px(kSliderH);
     return changed;
 }
@@ -450,9 +485,12 @@ void SavedGroup(float x, float& y, float w, UiState& s, UiActions& act) {
         name.erase(0, name.find_first_not_of(' '));
         name.erase(name.find_last_not_of(' ') + 1);
         if (name.empty())
-            name = TextFormat("J %.2f  K %.2f  σ %.2f%s%s", P.J, P.K, P.S,
-                              (int)P.N != 400 ? TextFormat("  N %d", (int)P.N) : "",
-                              P.eta > 0 ? TextFormat("  η %.3f", P.eta) : "");
+        {
+            name = TextFormat("J %.2f  K %.2f  σ %.2f", P.J, P.K, P.S);
+            if ((int)P.N != 400) name += TextFormat("  N %d", (int)P.N);
+            if (P.EtaEff() > 0) name += TextFormat("  η %.3f", P.EtaEff());
+            if (P.TorqueEff() != 0) name += TextFormat("  τ %+.2f", P.TorqueEff());
+        }
         bool replaced = false;
         for (auto& e : s.saved)
             if (e.name == name) { e.P = P; replaced = true; }
@@ -479,6 +517,7 @@ void SavedGroup(float x, float& y, float w, UiState& s, UiActions& act) {
         if (Button(r, label.c_str(), !armed && UiSavedActive(P, e), TEXT_ALIGN_LEFT) && !armed) {
             P = e.P;
             P.N = std::clamp(std::round(P.N), (double)model::kNMin, (double)s.nMax);  // --cpu caps N at 1000
+            IncludeInRanges(P);
             act.reinit = true;  // like a preset: fresh positions/phases with these parameters
         }
         if (Button(del, "×", armed, TEXT_ALIGN_CENTER)) {
@@ -499,6 +538,46 @@ void GroupLabel(const char* s, float x, float& y) {
     // .label: 500 11px mono, uppercase, letter-spacing 0.08em
     Text(F.mono11, s, x, y, pal::muted, F.mono11.baseSize * 0.08f);
     y += Px(13) + Px(kGroupGap);
+}
+
+// J / K bounds editor (addition, user request): "J [min] to [max]", "K [min] to [max]".
+// A box applies on Enter or a click elsewhere; Esc or an invalid entry reverts it.
+void RangesEditor(float x, float& y, float w, model::Params& P) {
+    double* vals[4] = {&gRangeJ.mn, &gRangeJ.mx, &gRangeK.mn, &gRangeK.mx};
+    const float rowH = Px(kBtnH), labW = Px(18), toW = Px(28);
+    const float boxW = (w - labW - toW) / 2;
+    for (int row = 0; row < 2; row++) {
+        Text(F.body13, row == 0 ? "J" : "K", x, y + (rowH - F.body13.baseSize) / 2, pal::fg);
+        Text(F.body12, "to", x + labW + boxW + (toW - TextW(F.body12, "to")) / 2,
+             y + (rowH - F.body12.baseSize) / 2, pal::muted);
+        for (int c = 0; c < 2; c++) {
+            const int k = 2 * row + c;
+            BoundBox& b = gBound[k];
+            if (!b.edit) std::snprintf(b.buf, sizeof b.buf, "%.2f", *vals[k]);
+            const Rectangle r = {x + labW + c * (boxW + toW), y, boxW, rowH};
+            if (b.edit && IsKeyPressed(KEY_ESCAPE)) b.edit = false;  // revert: the text resyncs next frame
+            if (GuiTextBox(r, b.buf, sizeof b.buf, b.edit)) {
+                if (!b.edit) {
+                    for (BoundBox& o : gBound) o.edit = false;  // one box at a time
+                    b.edit = true;
+                } else {  // leaving the box (Enter or a click elsewhere): apply if valid
+                    b.edit = false;
+                    char* end = nullptr;
+                    double v = std::strtod(b.buf, &end);
+                    if (end != b.buf) {
+                        Range& rg = row == 0 ? gRangeJ : gRangeK;
+                        v = Quantize(std::clamp(v, -model::kCouplingBoundMax, model::kCouplingBoundMax), 0, rg.step);
+                        const double minSpan = 10 * rg.step;
+                        if (c == 0 ? v <= rg.mx - minSpan : v >= rg.mn + minSpan) *vals[k] = v;
+                        double& pv = row == 0 ? P.J : P.K;
+                        pv = std::clamp(pv, rg.mn, rg.mx);  // narrowed past the current value: move it in
+                    }
+                }
+            }
+        }
+        y += rowH + Px(kBtnGap);
+    }
+    y -= Px(kBtnGap);
 }
 
 }  // namespace
@@ -552,7 +631,7 @@ Texture2D UiDiscTexture() { return gDisc; }
 
 bool UiStepParam(model::Params& P, char which, int dir) {
     double* v = which == 'J' ? &P.J : which == 'K' ? &P.K : which == 'S' ? &P.S : nullptr;
-    const Range r = which == 'J' ? kRangeJ : which == 'K' ? kRangeK : kRangeS;
+    const Range r = which == 'J' ? RangeJ() : which == 'K' ? RangeK() : kRangeS;
     if (!v || dir == 0) return false;
     const double nv = std::clamp(Quantize(*v + dir * r.step, r.mn, r.step), r.mn, r.mx);
     if (std::fabs(nv - *v) <= r.step * 0.5) return false;
@@ -572,7 +651,11 @@ bool UiSavedActive(const model::Params& P, const SavedParams& e) {
            std::fabs(e.P.N - P.N) < 0.5;
 }
 
-bool UiTextEditing() { return gNameEdit; }
+bool UiTextEditing() {
+    bool any = gNameEdit;
+    for (const BoundBox& b : gBound) any = any || b.edit;
+    return any;
+}
 
 UiActions UiPanel(Rectangle area, UiState& s) {
     UiActions act;
@@ -617,6 +700,7 @@ UiActions UiPanel(Rectangle area, UiState& s) {
                 P.J = model::kPresets[i].J;
                 P.K = model::kPresets[i].K;
                 P.S = model::kPresetSigma;  // the named states assume identical oscillators
+                IncludeInRanges(P);
                 act.reinit = true;          // re-init also re-draws ω with the new σ
             }
         }
@@ -632,15 +716,13 @@ UiActions UiPanel(Rectangle area, UiState& s) {
 
     // --- Coupling --- (ranges/steps from the reference <input type=range>)
     GroupLabel("COUPLING", x, y);
-    SliderCtrl(x, y, w, "J · phase → space", P.J, kRangeJ.mn, kRangeJ.mx, kRangeJ.step, 2, true);
+    const Range rj = RangeJ(), rk = RangeK();
+    SliderCtrl(x, y, w, "J · phase → space", P.J, rj.mn, rj.mx, rj.step, 2, true);
     y += Px(kGroupGap);
-    SliderCtrl(x, y, w, "K · phase sync", P.K, kRangeK.mn, kRangeK.mx, kRangeK.step, 2, true);
+    SliderCtrl(x, y, w, "K · phase sync", P.K, rk.mn, rk.mx, rk.step, 2, true);
     y += Px(kGroupGap);
     if (SliderCtrl(x, y, w, "Frequency spread σ", P.S, kRangeS.mn, kRangeS.mx, kRangeS.step, 2, true))
         act.refreq = true;
-    y += Px(kGroupGap);
-    // Addition (user request): opt-in phase noise, 0 = the reference model
-    SliderCtrl(x, y, w, "Phase noise η", P.eta, kRangeEta.mn, kRangeEta.mx, kRangeEta.step, 3, true);
     y += Px(kSectionGap);
 
     // --- Cursor ---
@@ -707,7 +789,8 @@ UiActions UiPanel(Rectangle area, UiState& s) {
 
 void UiToast(Rectangle canvas, const char* msg) {
     const Font& m = F.mono12;
-    const float pad = Px(8), x = canvas.x + Px(16), y = canvas.y + Px(14);
+    // below the Menu button (top-left of the canvas)
+    const float pad = Px(8), x = canvas.x + Px(16), y = canvas.y + Px(16) + Px(kBtnH) + Px(10);
     const float tw = std::fmin(TextW(m, msg), canvas.width - Px(32) - 2 * pad);
     const Rectangle box = {x, y, tw + 2 * pad, m.baseSize + 2 * pad};
     DrawRectangleRec(box, pal::panel);
@@ -733,6 +816,10 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         {"  sync R ", m, pal::muted}, {c, m, pal::fg},
     };
     std::vector<Piece> full = run;
+    if (h.frameOn) {
+        full.push_back({"  frame Ω ", m, pal::muted});
+        full.push_back({TextFormat("%+.3f", h.frameOmega), m, pal::fg});
+    }
     if (h.eta > 0) {
         full.push_back({"  η ", m, pal::muted});
         full.push_back({TextFormat("%.3f", h.eta), m, pal::fg});
@@ -746,12 +833,22 @@ void UiHud(Rectangle canvas, const HudValues& h) {
     DrawRun(full, canvas.x + Px(16), y0);
     // Angular momentum line (addition, user request): circulation L_abs and the net L relative to it,
     // which is 0 up to float rounding unless the cursor pushes (see RotationStats in sim_cpu.h).
+    // With the torque drive on, L is set by τ (≈ τ, model.h), so show L itself and τ instead of the ratio.
     const char* labs = h.rotValid ? TextFormat("%.2e", h.Labs) : "–";
-    const char* ratio = h.rotValid && h.Labs > 0 ? TextFormat("%+.0e", h.Lnet / h.Labs) : "–";
-    const std::vector<Piece> rot = {
+    std::vector<Piece> rot = {
         {"L", m, pal::muted}, {"abs", sb, pal::muted, sub}, {" ", m, pal::muted}, {labs, m, pal::fg},
-        {"  L/L", m, pal::muted}, {"abs", sb, pal::muted, sub}, {" ", m, pal::muted}, {ratio, m, pal::fg},
     };
+    if (h.torque != 0) {
+        rot.push_back({"  L ", m, pal::muted});
+        rot.push_back({h.rotValid ? TextFormat("%+.3f", h.Lnet) : "–", m, pal::fg});
+        rot.push_back({"  τ ", m, pal::muted});
+        rot.push_back({TextFormat("%+.2f", h.torque), m, pal::fg});
+    } else {
+        rot.push_back({"  L/L", m, pal::muted});
+        rot.push_back({"abs", sb, pal::muted, sub});
+        rot.push_back({" ", m, pal::muted});
+        rot.push_back({h.rotValid && h.Labs > 0 ? TextFormat("%+.0e", h.Lnet / h.Labs) : "–", m, pal::fg});
+    }
     DrawRun(rot, canvas.x + Px(16), y0 - lineH);
     // Phase 4 performance line, above the order parameters
     const std::vector<Piece> perf = {
@@ -765,6 +862,101 @@ void UiHud(Rectangle canvas, const HudValues& h) {
 }
 
 float UiPx(float cssPx) { return Px(cssPx); }
+
+// --- "Menu" dropdown over the canvas (addition, user request): the opt-in additions, off the sidebar ---
+namespace {
+constexpr float kMenuMargin = 16;   // CSS px from the canvas's top-left corner
+constexpr float kMenuW = 280;       // dropdown width
+constexpr float kMenuPad = 12;
+constexpr float kMenuItemGap = 12;
+bool gMenuOpen = false;
+float gMenuH = 0;                   // dropdown height measured last frame
+Rectangle gMenuBlock = {0, 0, 0, 0};  // button + open dropdown: the canvas pointer ignores it (last frame)
+
+// Checkbox + label row; clicking either toggles `on`. Returns true when toggled.
+bool CheckRow(float x, float& y, const char* label, bool& on) {
+    const float bs = Px(12);
+    const Rectangle box = {x, y + (Px(kCtrlLabelH) - bs) / 2, bs, bs};
+    const Rectangle hit = {x, y, bs + Px(6) + TextW(F.body13, label), Px(kCtrlLabelH)};
+    const bool hover = CheckCollisionPointRec(GetMousePosition(), hit);
+    const bool toggled = hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    if (toggled) on = !on;
+    DrawRectangleRoundedLinesEx(box, 0.25f, 4, 1, on || hover ? pal::accent : pal::muted);
+    if (on) {
+        const float in = Px(3);
+        DrawRectangleRounded({box.x + in, box.y + in, bs - 2 * in, bs - 2 * in}, 0.25f, 4, pal::accent);
+    }
+    Text(F.body13, label, x + bs + Px(6), y + Px(1), on ? pal::fg : pal::muted);
+    y += Px(kCtrlLabelH);
+    return toggled;
+}
+}  // namespace
+
+Rectangle UiMenuRect() { return gMenuBlock; }
+
+bool UiMenuActive(const UiState& s) {
+    return s.P.etaOn || s.P.torqueOn || s.frameOn || gCustomRanges;
+}
+
+void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaValid) {
+    model::Params& P = s.P;
+    const char* t = gMenuOpen ? "Menu ▴" : "Menu ▾";
+    const float bw = TextW(F.body12, t) + Px(24), bh = Px(kBtnH);
+    const Rectangle btn = {canvas.x + Px(kMenuMargin), canvas.y + Px(kMenuMargin), bw, bh};
+    DrawRectangleRec(btn, pal::panel);  // opaque under raygui's transparent button
+    if (Button(btn, t, gMenuOpen || UiMenuActive(s), TEXT_ALIGN_CENTER)) {
+        gMenuOpen = !gMenuOpen;
+        for (BoundBox& b : gBound) b.edit = false;
+    }
+    bool editing = false;
+    for (const BoundBox& b : gBound) editing = editing || b.edit;
+    if (gMenuOpen && !editing && IsKeyPressed(KEY_ESCAPE)) gMenuOpen = false;
+    gMenuBlock = btn;
+    if (!gMenuOpen) return;
+
+    // Dropdown: stays open while the canvas is used (closes with the button or Esc)
+    const float pad = Px(kMenuPad), w = Px(kMenuW) - 2 * pad;
+    const Rectangle drop = {btn.x, btn.y + bh + Px(4), Px(kMenuW), std::fmax(gMenuH, Px(40))};
+    DrawRectangleRec(drop, pal::panel);
+    DrawRectangleLinesEx(drop, 1, pal::line);
+    const float x = drop.x + pad;
+    float y = drop.y + pad;
+
+    // Phase noise η (model change, 0 = the reference model); unchecking turns it off and hides it
+    if (P.etaOn) SliderCtrl(x, y, w, "Phase noise η", P.eta, kRangeEta.mn, kRangeEta.mx, kRangeEta.step, 3, true, &P.etaOn);
+    else CheckRow(x, y, "Phase noise η", P.etaOn);
+    y += Px(kMenuItemGap);
+    // Torque τ about the COM (model change)
+    if (P.torqueOn)
+        SliderCtrl(x, y, w, "Torque τ", P.torque, kRangeTorque.mn, kRangeTorque.mx, kRangeTorque.step, 2, true,
+                   &P.torqueOn);
+    else CheckRow(x, y, "Torque τ", P.torqueOn);
+    y += Px(kMenuItemGap);
+    // Co-rotating frame (view only): turns with the swarm's mean angular velocity Ω = L / I
+    CheckRow(x, y, "Co-rotating frame", s.frameOn);
+    if (s.frameOn) {
+        y += Px(kCtrlGap);
+        const char* o = frameOmegaValid ? TextFormat("Ω = L / I = %+.4f", frameOmega) : "Ω = L / I = –";
+        Text(F.mono12, o, x + Px(18), y, pal::muted);
+        y += F.mono12.baseSize;
+    }
+    y += Px(kMenuItemGap);
+    // Custom J / K slider bounds; off = the reference's
+    if (CheckRow(x, y, "Custom J, K ranges", gCustomRanges)) {
+        for (BoundBox& b : gBound) b.edit = false;
+        if (!gCustomRanges) {  // back to the reference bounds: bring J, K inside them
+            P.J = std::clamp(P.J, kRefRangeJ.mn, kRefRangeJ.mx);
+            P.K = std::clamp(P.K, kRefRangeK.mn, kRefRangeK.mx);
+        }
+    }
+    if (gCustomRanges) {
+        y += Px(kCtrlGap) * 2;
+        RangesEditor(x, y, w, P);
+    }
+    y += pad;
+    gMenuH = y - drop.y;
+    gMenuBlock = {btn.x, btn.y, drop.width, drop.y + drop.height - btn.y};
+}
 
 Rectangle UiPhasePlotFrame(Rectangle canvas) {
     const Font& m = F.mono11;

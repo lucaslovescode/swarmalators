@@ -58,7 +58,9 @@ struct Args {
     bool sweepGrid = false;       // --sweep-J given: sweep a (J, K) grid
     double sweepJFrom = -1.0, sweepJTo = 1.0, sweepJStep = 0.1;
     double eta = 0.0;             // phase noise: initial GUI value and the sweep's
+    double torque = 0.0;          // torque drive τ: initial GUI value and the sweep's
     bool phasePlot = false;       // dev: start with the (φ, θ) inset on
+    bool frameOn = false;         // --corotate: start in the co-rotating frame
     std::string csv;
 };
 
@@ -111,7 +113,10 @@ Args ParseArgs(int argc, char** argv) {
             if (got == 3) a.sweepJStep = std::fabs(d);
         }
         else if (!std::strcmp(s, "--eta")) a.eta = std::clamp(std::atof(next()), 0.0, model::kEtaMax);
+        else if (!std::strcmp(s, "--torque"))
+            a.torque = std::clamp(std::atof(next()), -model::kTorqueMax, model::kTorqueMax);
         else if (!std::strcmp(s, "--phase-plot")) a.phasePlot = true;
+        else if (!std::strcmp(s, "--corotate")) a.frameOn = true;
         else if (!std::strcmp(s, "--steps")) a.sweepSteps = std::atoi(next());
         else if (!std::strcmp(s, "--adiabatic")) a.sweepAdiabatic = true;
         else if (!std::strcmp(s, "--csv")) a.csv = next();
@@ -126,10 +131,11 @@ Args ParseArgs(int argc, char** argv) {
                         "                    the state over from the previous K), --csv file\n"
                         "  --sweep-J FROM:TO[:STEP]  with or without --sweep-K: sweep the (J, K) grid instead\n"
                         "  --eta E           phase noise (0 = the reference model): GUI start value, and the sweeps'\n"
+                        "  --torque T        torque drive about the COM (0 = the reference model): GUI start value, and the sweeps'\n"
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
                         "  --ui-scale S      text/panel scale (default: the monitor's DPI scale, e.g. 1.25)\n"
-                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F] [--phase-plot]\n");
+                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F] [--phase-plot] [--corotate]\n");
             std::exit(0);
         }
     }
@@ -206,7 +212,7 @@ struct SweepRow {
 
 // Run one (J, K) for `steps` steps from the sim's current state, averaging over the last 20%
 // (sampled every 10 steps, like --sanity).
-SweepRow SweepOne(SimCPU& sim, double J, double K, double eta, int steps) {
+SweepRow SweepOne(SimCPU& sim, double J, double K, double eta, double torque, int steps) {
     const model::Params def;
     const CursorInput noCursor;
     const int avgOver = std::max(1, steps / 5);
@@ -215,7 +221,7 @@ SweepRow SweepOne(SimCPU& sim, double J, double K, double eta, int steps) {
     row.K = K;
     int samples = 0;
     for (int s = 0; s < steps; s++) {
-        sim.step(model::kDt, J, K, def.F, def.R, noCursor, eta);
+        sim.step(model::kDt, J, K, def.F, def.R, noCursor, eta, torque);
         if (s >= steps - avgOver && (s % 10 == 0 || s == steps - 1)) {
             const OrderParams o = sim.orderParams();
             const RotationStats r = sim.rotation();
@@ -258,8 +264,8 @@ int RunSweep(const Args& args) {
                     Ks.front(), Ks.back(), Ks.size());
     else
         std::printf("K sweep: J=%.3f", args.sweepJ);
-    std::printf(", N=%d, sigma=0, eta=%g, dt=%.2f, %d steps per point (t=%.0f), seed=%llu, %s\n", N, args.eta,
-                model::kDt, steps, steps * model::kDt, (unsigned long long)args.seed,
+    std::printf(", N=%d, sigma=0, eta=%g, torque=%g, dt=%.2f, %d steps per point (t=%.0f), seed=%llu, %s\n", N, args.eta,
+                args.torque, model::kDt, steps, steps * model::kDt, (unsigned long long)args.seed,
                 args.sweepAdiabatic ? "adiabatic (state carried from the previous K)"
                                     : "fresh start per point (same initial state)");
     std::printf("Averages over the last %d steps. L_abs = mean |l_i|, l_i = (x_i - COM) x (v_i - mean v);\n"
@@ -277,13 +283,13 @@ int RunSweep(const Args& args) {
                 SimCPU sim(args.seed);
                 sim.init(N, 0.0);
                 for (size_t k = 0; k < Ks.size(); k++) {
-                    rows[it * Ks.size() + k] = SweepOne(sim, Js[it], Ks[k], args.eta, steps);
+                    rows[it * Ks.size() + k] = SweepOne(sim, Js[it], Ks[k], args.eta, args.torque, steps);
                     std::fprintf(stderr, "\r%zu / %zu", ++done, total);
                 }
             } else {
                 SimCPU sim(args.seed);  // the same initial state for every point
                 sim.init(N, 0.0);
-                rows[it] = SweepOne(sim, Js[it / Ks.size()], Ks[it % Ks.size()], args.eta, steps);
+                rows[it] = SweepOne(sim, Js[it / Ks.size()], Ks[it % Ks.size()], args.eta, args.torque, steps);
                 std::fprintf(stderr, "\r%zu / %zu", ++done, total);
             }
         }
@@ -418,7 +424,8 @@ int RunValidate(const Args& args) {
                 rotErr = 1e9;
             } else {
                 rotErr = std::max({rotErr, std::fabs(got.rot.Labs - want.Labs) / want.Labs,
-                                   std::fabs(got.rot.Lnet - want.Lnet) / want.Labs});
+                                   std::fabs(got.rot.Lnet - want.Lnet) / want.Labs,
+                                   std::fabs(got.rot.I - want.I) / want.I});
                 if (!k.cursor) rotNet = std::max(rotNet, std::fabs(got.rot.Lnet) / got.rot.Labs);
             }
         }
@@ -463,6 +470,7 @@ int RunValidate(const Args& args) {
         cur.active = true; cur.x = 0.1; cur.y = -0.2;
         std::vector<float> whole, sliced;
         gpu.SetPhaseNoise(0.05);  // the noise must not depend on how a step is sliced
+        gpu.SetTorque(0.3);       // nor the vortex center (the COM summed inside each slice's invocations)
         gpu.Upload(init);
         gpu.Step(50, model::kDt, 1.0, -0.75, def.F, def.R, cur);
         gpu.Readback(whole);
@@ -470,10 +478,11 @@ int RunValidate(const Args& args) {
         gpu.Step(50, model::kDt, 1.0, -0.75, def.F, def.R, cur, 300);  // 300: not a multiple of 256
         gpu.Readback(sliced);
         gpu.SetPhaseNoise(0.0);
+        gpu.SetTorque(0.0);
         double maxDiff = 0;
         for (size_t i = 0; i < whole.size(); i++) maxDiff = std::max(maxDiff, (double)std::fabs(whole[i] - sliced[i]));
         sliceOk = maxDiff == 0.0;
-        std::printf("\nsplit steps (300-row slices) vs whole steps, N=1000, 50 steps, eta=0.05: max diff %.1e  %s\n", maxDiff,
+        std::printf("\nsplit steps (300-row slices) vs whole steps, N=1000, 50 steps, eta=0.05, torque=0.3: max diff %.1e  %s\n", maxDiff,
                     sliceOk ? "PASS (bit-identical)" : "FAIL");
     }
     allOk = allOk && sliceOk;
@@ -509,6 +518,44 @@ int RunValidate(const Args& args) {
                     want, m, noiseOk ? "PASS" : "FAIL");
     }
     allOk = allOk && noiseOk;
+
+    // Torque drive: one step CPU vs GPU from the same float state, and the net angular momentum,
+    // which the pair terms leave at exactly 0, so L = τ·mean(r²/(r² + c²)) about the start COM.
+    bool torqueOk = true;
+    {
+        const double tq = 0.5;
+        SimCPU cpu(args.seed + 21);
+        cpu.init(2000, 0.0);
+        cpu.quantizeToFloat();
+        gpu.Upload(cpu);
+        double cx, cy;
+        cpu.centerOfMass(cx, cy);
+        double want = 0;
+        const double c2 = model::kTorqueCore * model::kTorqueCore;
+        for (int i = 0; i < cpu.N(); i++) {
+            const double dx = cpu.x()[i] - cx, dy = cpu.y()[i] - cy, r2 = dx * dx + dy * dy;
+            want += tq * r2 / (r2 + c2);
+        }
+        want /= cpu.N();
+        cpu.step(model::kDt, 1.0, -0.75, def.F, def.R, CursorInput{}, 0.0, tq);
+        gpu.SetTorque(tq);
+        gpu.Step(1, model::kDt, 1.0, -0.75, def.F, def.R, CursorInput{});
+        gpu.SetTorque(0.0);
+        std::vector<float> g;
+        gpu.Readback(g);
+        const MaxErr e = Compare(g, cpu);
+        gpu.Reduce();
+        gpu.Finish();
+        GpuStats got;
+        const RotationStats rc = cpu.rotation();
+        const bool haveStats = gpu.Stats(got) && got.rot.valid;
+        const double errCpu = std::fabs(rc.Lnet - want) / want;
+        const double errGpu = haveStats ? std::fabs(got.rot.Lnet - want) / want : 1e9;
+        torqueOk = e.x < kOneStepTol && e.th < kOneStepTol && errCpu < 1e-9 && errGpu < 1e-3;
+        std::printf("torque=%.1f, N=2000, 1 step: max err %.1e; L_net CPU %.6f GPU %.6f (expect %.6f)  %s\n", tq,
+                    std::max(e.x, e.th), rc.Lnet, haveStats ? got.rot.Lnet : 0.0, want, torqueOk ? "PASS" : "FAIL");
+    }
+    allOk = allOk && torqueOk;
 
     // Rewind snapshots: restore must be exact, and re-running from a restored state must
     // reproduce the original trajectory bit for bit (same state + params -> same result).
@@ -557,7 +604,7 @@ int RunValidate(const Args& args) {
                 reduceOk ? "PASS" : "FAIL");
     allOk = allOk && reduceOk;
     const bool rotOk = rotErr < kRotTol && rotNet < kRotTol;
-    std::printf("angular momentum after 1 step, GPU vs CPU (relative to L_abs): max error %.1e; "
+    std::printf("angular momentum after 1 step, GPU vs CPU (L relative to L_abs, and I): max error %.1e; "
                 "GPU |L|/L_abs without cursor: max %.1e  %s\n", rotErr, rotNet, rotOk ? "PASS" : "FAIL");
     allOk = allOk && rotOk;
     if (anyLimited)
@@ -711,9 +758,19 @@ int main(int argc, char** argv) {
     }
     ui.trails = args.shotTrails;
     ui.P.eta = args.eta;
+    ui.P.etaOn = args.eta > 0;
+    ui.P.torque = args.torque;
+    ui.P.torqueOn = args.torque != 0;
     ui.phasePlot = args.phasePlot;
+    ui.frameOn = args.frameOn;
     if (args.n > 0) ui.P.N = std::clamp(args.n, model::kNMin, ui.nMax);
     double camX = 0, camY = 0;
+    // Co-rotating frame (view only): angle α of the live state, integrated from the measured Ω = L / I
+    // in model time (frozen while paused). Each snapshot keeps its α, so rewinding shows it as it was.
+    double frameAngle = 0;
+    std::vector<double> histAngle;  // α per history slot
+    double omegaNow = 0;            // swarm's mean angular velocity, last measured
+    bool omegaValid = false;
 
     // --- rewind history (addition to the reference): one snapshot per frame that advanced ---
     HistoryRing hist;
@@ -724,6 +781,7 @@ int main(int argc, char** argv) {
     auto saveSnapshot = [&]() {
         const int slot = hist.Push(simSteps);
         if (slot < 0) return;
+        histAngle[slot] = frameAngle;
         if (useGpu) gpu.SaveSnapshot(slot);
         else sim.getState(&cpuHist[(size_t)slot * 4 * sim.N()]);
     };
@@ -743,6 +801,7 @@ int main(int argc, char** argv) {
             if (cpuHist.size() != need) cpuHist.assign(need, 0.0);
         }
         hist.Reset(cap);
+        histAngle.assign(cap, 0.0);
         simSteps = 0;
         histPos = 0;
         saveSnapshot();
@@ -752,6 +811,7 @@ int main(int argc, char** argv) {
         sim.init((int)ui.P.N, ui.P.S);
         if (useGpu) gpu.Upload(sim);
         camX = 0; camY = 0;
+        frameAngle = 0;
         resetHistory();
     };
     init();
@@ -783,6 +843,9 @@ int main(int argc, char** argv) {
         const int panelW = UiPanelWidth();
         const int W = std::max(1, GetScreenWidth() - panelW);
         const int H = std::max(1, GetScreenHeight());
+        // Pointer; not on the canvas while over the Menu button or its open dropdown
+        const Vector2 mp = GetMousePosition();
+        const bool overPopover = CheckCollisionPointRec(mp, UiMenuRect());
         if (W != canvasW || H != canvasH) {  // resize(): reallocate and clear
             if (canvas.id) UnloadRenderTexture(canvas);
             canvas = LoadRenderTexture(W, H);
@@ -793,9 +856,10 @@ int main(int argc, char** argv) {
         const bool keys = !UiTextEditing();
         // --- zoom: mouse wheel over the canvas, +/- keys, 0 resets ---
         {
-            const Vector2 m = GetMousePosition();
+            const Vector2 m = mp;
             double notches = 0;
-            if (IsCursorOnScreen() && m.x >= 0 && m.x < W && m.y >= 0 && m.y < H) notches += GetMouseWheelMove();
+            if (IsCursorOnScreen() && !overPopover && m.x >= 0 && m.x < W && m.y >= 0 && m.y < H)
+                notches += GetMouseWheelMove();
             if (keys && (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD))) notches += 1;
             if (keys && (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT))) notches -= 1;
             if (notches != 0) zoom = std::clamp(zoom * std::pow(model::kZoomStep, notches), model::kZoomMin, model::kZoomMax);
@@ -804,8 +868,7 @@ int main(int argc, char** argv) {
         const double scale = std::min(W, H) / model::kScaleDivisor * zoom;
 
         // --- pointer ---
-        const Vector2 mp = GetMousePosition();
-        const bool overCanvas = IsCursorOnScreen() && mp.x >= 0 && mp.x < W && mp.y >= 0 && mp.y < H;
+        const bool overCanvas = IsCursorOnScreen() && !overPopover && mp.x >= 0 && mp.x < W && mp.y >= 0 && mp.y < H;
         if (overCanvas && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) captured = true;
         if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) captured = false;
         cursor.active = overCanvas || captured;
@@ -856,13 +919,26 @@ int main(int argc, char** argv) {
             else if (gpu.Stats(gpuStats)) { mx = gpuStats.comX; my = gpuStats.comY; }
             camX += (mx - camX) * model::kCamFollow;
             camY += (my - camY) * model::kCamFollow;
+            const RotationStats rs = useGpu ? gpuStats.rot : sim.rotation();
+            omegaValid = rs.valid && rs.I > 0;
+            omegaNow = omegaValid ? rs.Omega() : 0.0;
         }
-        cursor.x = (lastPX - W / 2.0) / scale + camX;  // toWorld()
-        cursor.y = (lastPY - H / 2.0) / scale + camY;
+        // Angle of the rotating frame for the state on screen: a rewound snapshot is Ω·(time back) earlier.
+        auto viewAngle = [&]() {
+            if (!ui.frameOn) return 0.0;
+            return histPos > 0 ? histAngle[hist.SlotBack(histPos)] : frameAngle;
+        };
+        {  // toWorld(), turned back by the frame angle
+            const double a = viewAngle(), ca = std::cos(a), sa = std::sin(a);
+            const double dx = (lastPX - W / 2.0) / scale, dy = (lastPY - H / 2.0) / scale;
+            cursor.x = camX + ca * dx - sa * dy;
+            cursor.y = camY + sa * dx + ca * dy;
+        }
 
         // --- simulate ---
         if (!ui.paused && !reviewing) {
             if (histPos > 0) {  // resuming from an earlier point: its old future is discarded
+                frameAngle = viewAngle();
                 hist.DropNewest(histPos);
                 simSteps = hist.StepBack(0);
                 histPos = 0;
@@ -872,26 +948,30 @@ int main(int argc, char** argv) {
                 // The reference's 12 ms compute budget, measured with GPU timer queries. At large N
                 // that buys less than one step per frame; the step is then split across frames
                 // (adaptive substeps) so the frame rate holds while the simulation slows down.
-                gpu.SetPhaseNoise(ui.P.eta);
+                gpu.SetPhaseNoise(ui.P.EtaEff());
+                gpu.SetTorque(ui.P.TorqueEff());
                 lastSteps = gpu.Advance(want, model::kStepBudgetMs, model::kDt, ui.P.J, ui.P.K, ui.P.F,
                                         ui.P.R, cursor);
             } else {
                 const double t0 = NowMs();
                 lastSteps = 0;
                 for (int k = 0; k < want; k++) {
-                    sim.step(model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor, ui.P.eta);
+                    sim.step(model::kDt, ui.P.J, ui.P.K, ui.P.F, ui.P.R, cursor, ui.P.EtaEff(), ui.P.TorqueEff());
                     lastSteps++;
                     if (NowMs() - t0 > model::kStepBudgetMs) break;
                 }
                 cpuStepMs = (NowMs() - t0) / lastSteps;
             }
             perfSteps += lastSteps;
+            if (ui.frameOn) frameAngle = std::remainder(frameAngle + omegaNow * model::kDt * lastSteps, kTau);
             if (lastSteps > 0) {
                 simSteps += lastSteps;
                 saveSnapshot();
             }
         }
+        if (!ui.frameOn) frameAngle = 0;  // switching the frame on starts from the lab orientation
         if (useGpu) gpu.Reduce();  // COM + order parameters of this frame's state, read back later
+        const double frameA = viewAngle();
 
         // --- draw the canvas (trails fade instead of clearing) ---
         BeginTextureMode(canvas);
@@ -905,15 +985,17 @@ int main(int argc, char** argv) {
             const double rad = std::clamp(scale * model::kDotScale * std::sqrt(model::kDotRefN / N),
                                           model::DotMinPx(N), model::kDotMaxPx);
             if (useGpu) {
-                gpu.Draw(camX, camY, scale, W, H, rad);  // straight from the state SSBO
+                gpu.Draw(camX, camY, scale, W, H, rad, frameA);  // straight from the state SSBO
             } else {
                 const auto& X = sim.x();
                 const auto& Y = sim.y();
                 const auto& TH = sim.theta();
                 const Rectangle src = {0, 0, (float)dotTex.width, (float)dotTex.height};
                 const float d = (float)(2 * rad);
+                const double fc = std::cos(frameA), fs = std::sin(frameA);  // rotate by −α
                 for (int i = 0; i < N; i++) {
-                    const double sx = W / 2.0 + (X[i] - camX) * scale, sy = H / 2.0 + (Y[i] - camY) * scale;
+                    const double dx = X[i] - camX, dy = Y[i] - camY;
+                    const double sx = W / 2.0 + (fc * dx + fs * dy) * scale, sy = H / 2.0 + (-fs * dx + fc * dy) * scale;
                     if (sx < -10 || sy < -10 || sx > W + 10 || sy > H + 10) continue;
                     DrawTexturePro(dotTex, src, {(float)(sx - rad), (float)(sy - rad), d, d}, {0, 0}, 0,
                                    PhaseColor(lut, TH[i]));
@@ -953,14 +1035,15 @@ int main(int argc, char** argv) {
             const double dotR = UiPx(model::kPhasePlotDotPx);
             if (useGpu) {
                 const double cx = gpuStats.comX, cy = gpuStats.comY;  // reduce.comp, 1–2 frames old
-                gpu.DrawPhasePlot(cx, cy, pr.x, pr.y, pr.width, pr.height, GetScreenWidth(), GetScreenHeight(), dotR);
+                gpu.DrawPhasePlot(cx, cy, pr.x, pr.y, pr.width, pr.height, GetScreenWidth(), GetScreenHeight(), dotR,
+                                  frameA);
             } else {
                 double cx, cy;
                 sim.centerOfMass(cx, cy);
                 const Rectangle src = {0, 0, (float)dotTex.width, (float)dotTex.height};
                 const float d = (float)(2 * dotR);
                 for (int i = 0; i < sim.N(); i++) {
-                    double phi = std::atan2(sim.y()[i] - cy, sim.x()[i] - cx);
+                    double phi = std::fmod(std::atan2(sim.y()[i] - cy, sim.x()[i] - cx) - frameA, kTau);
                     if (phi < 0) phi += kTau;
                     double th = std::fmod(sim.theta()[i], kTau);
                     if (th < 0) th += kTau;
@@ -993,14 +1076,18 @@ int main(int argc, char** argv) {
             perfSteps = 0; perfFrames = 0; perfT0 = now;
         }
         hud.zoom = zoom;
-        hud.eta = ui.P.eta;
+        hud.eta = ui.P.EtaEff();
+        hud.torque = ui.P.TorqueEff();
+        hud.frameOn = ui.frameOn;
+        hud.frameOmega = omegaNow;
         if (GetTime() < toastUntil) UiToast({0, 0, (float)W, (float)H}, toast.c_str());
         UiHud({0, 0, (float)W, (float)H}, hud);
+        UiMenu({0, 0, (float)W, (float)H}, ui, omegaNow, omegaValid);  // after the canvas overlays: on top
 
         ui.histCount = hist.Count();
         ui.histPos = histPos;
         ui.histBack = hist.Count() > 0 ? (hist.StepBack(0) - hist.StepBack(histPos)) * model::kDt : 0.0;
-        const UiActions act = UiPanel({(float)W, 0, (float)panelW, (float)H}, ui);
+        const UiActions act = UiPanel({(float)W, 0, (float)panelW, (float)GetScreenHeight()}, ui);
         EndDrawing();
 
         if (!args.shot.empty() && frame == args.shotFrames) {

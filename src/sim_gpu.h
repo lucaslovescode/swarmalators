@@ -46,6 +46,8 @@ public:
     // Phase noise η (model::kEtaMax comment) for the following steps; 0 = off. The noise of each
     // step is a hash of (particle, step counter), so split steps get the same noise as whole ones.
     void SetPhaseNoise(double eta) { eta_ = eta; }
+    // Torque drive τ (model::kTorqueMax comment) for the following steps; 0 = off.
+    void SetTorque(double torque) { torque_ = torque; }
     // Read the current state back as 4·N floats (x, y, θ, ω per agent). Synchronizes: tests only.
     void Readback(std::vector<float>& out) const;
 
@@ -62,11 +64,12 @@ public:
     double StepMs();
 
     // Draw the particles into the currently bound render target (canvas of W×H px).
-    void Draw(double camX, double camY, double scale, int W, int H, double radiusPx);
+    // frameAngle: rotating-frame angle α (view only), the world turned by −α about the camera.
+    void Draw(double camX, double camY, double scale, int W, int H, double radiusPx, double frameAngle = 0);
     // (φ, θ) scatter into the rectangle (x, y, w, h) px of a W×H target: φ = angle about (comX, comY)
     // across, θ up, both 0 → 2π.
     void DrawPhasePlot(double comX, double comY, float x, float y, float w, float h, int W, int H,
-                       double radiusPx);
+                       double radiusPx, double frameAngle = 0);
 
     int N() const { return n_; }
 
@@ -85,10 +88,12 @@ private:
 
     unsigned int stepProg_ = 0, reduceProg_ = 0, drawProg_ = 0, vao_ = 0;
     int locN_ = -1, locDt_ = -1, locJ_ = -1, locK_ = -1, locF_ = -1, locR_ = -1, locMouse_ = -1,
-        locCursorOn_ = -1, locRowBegin_ = -1, locRowEnd_ = -1, locNoise_ = -1, locNoiseSeed_ = -1;
+        locCursorOn_ = -1, locRowBegin_ = -1, locRowEnd_ = -1, locNoise_ = -1, locNoiseSeed_ = -1,
+        locTorque_ = -1, locTorqueCore2_ = -1;
     int rlocN_ = -1, rlocPass_ = -1, rlocGroups_ = -1, rlocMotion_ = -1;
-    int dlocCam_ = -1, dlocScale_ = -1, dlocView_ = -1, dlocRadius_ = -1, dlocMode_ = -1, dlocRect_ = -1;
+    int dlocCam_ = -1, dlocScale_ = -1, dlocView_ = -1, dlocRadius_ = -1, dlocMode_ = -1, dlocRect_ = -1, dlocFrame_ = -1;
     double eta_ = 0;
+    double torque_ = 0;
     unsigned int stepCounter_ = 0;  // completed steps, seeds the phase noise
 
     unsigned int buf_[2] = {0, 0};  // ping-pong state

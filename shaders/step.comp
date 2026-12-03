@@ -26,6 +26,8 @@ uniform vec2 uMouse;       // cursor, world units
 uniform int uCursorOn;     // pointer over canvas && F > 0
 uniform float uNoise;      // η·sqrt(dt): Euler–Maruyama phase noise (0 = off, the reference model)
 uniform uint uNoiseSeed;   // changes every step; the noise is a hash of (particle, seed)
+uniform float uTorque;     // τ: vortex drive about the COM (0 = off, the reference model; model.h kTorqueMax)
+uniform float uTorqueCore2;  // c²: vortex core radius squared
 
 const float kSoftening = 1e-4;   // r2 = dx² + dy² + 1e-4
 const float kCursorEps = 1e-3;   // r = |d| + 1e-3
@@ -56,6 +58,7 @@ void main() {
     float ci = cos(si.z), sn = sin(si.z);
     vec2 v = vec2(0.0);
     float d = 0.0;
+    vec2 com = vec2(0.0);  // Σ x_j, for the vortex center (only with torque); same order in every invocation
 
     for (int base = 0; base < uN; base += TILE) {
         int j = base + int(gl_LocalInvocationID.x);
@@ -65,6 +68,8 @@ void main() {
         }
         barrier();
         int count = min(TILE, uN - base);
+        if (uTorque != 0.0)
+            for (int k = 0; k < count; k++) com += tile[k].xy;
         for (int k = 0; k < count; k++) {
             if (base + k == i) continue;  // self term is exactly 0 in the model; skip rounding residue
             vec4 t = tile[k];
@@ -92,6 +97,15 @@ void main() {
         }
     }
     vec2 x = si.xy + u * uDt;
+    if (uTorque != 0.0) {
+        // Vortex: velocity w·ẑ×d with w = τ/(r² + c²); moved by an exact rotation of d by w·dt.
+        com *= invN;
+        vec2 dc = si.xy - com;
+        float w = uTorque / (dot(dc, dc) + uTorqueCore2);
+        float ca = cos(w * uDt), sa = sin(w * uDt);
+        x = com + vec2(ca * dc.x - sa * dc.y, sa * dc.x + ca * dc.y) + u * uDt;
+        u += w * vec2(-dc.y, dc.x);
+    }
     float th = si.z + (si.w + uK * invN * d) * uDt;
     if (uNoise > 0.0) th += uNoise * gaussian(i);
     th = mod(th, kTau);  // keep θ in [0, 2π): float32 drifts if it grows unbounded

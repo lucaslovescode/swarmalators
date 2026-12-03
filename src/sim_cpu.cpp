@@ -38,7 +38,8 @@ void SimCPU::setFreqs(double sigma) {
     }
 }
 
-void SimCPU::step(double dt, double J, double K, double F, double R, const CursorInput& cursor, double eta) {
+void SimCPU::step(double dt, double J, double K, double F, double R, const CursorInput& cursor, double eta,
+                  double torque) {
     const int N = n_;
     const double invN = 1.0 / N;
     std::fill(vx_.begin(), vx_.end(), 0.0);
@@ -69,6 +70,9 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
     const bool on = cursor.active && F > 0;
     const double kick = eta > 0 ? eta * std::sqrt(dt) : 0.0;  // Euler–Maruyama: η·sqrt(dt)·ξ
     std::normal_distribution<double> gauss(0.0, 1.0);
+    double cx = 0, cy = 0;  // vortex center: COM of the start positions
+    if (torque != 0) { centerOfMass(cx, cy); }
+    const double c2 = model::kTorqueCore * model::kTorqueCore;
     for (int i = 0; i < N; i++) {
         double ux = vx_[i] * invN, uy = vy_[i] * invN;
         if (on) {
@@ -79,8 +83,19 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
                 ux += dx / r * m; uy += dy / r * m;
             }
         }
-        ox_[i] = x_[i]; oy_[i] = y_[i]; ux_[i] = ux; uy_[i] = uy;
-        x_[i] += ux * dt; y_[i] += uy * dt;
+        ox_[i] = x_[i]; oy_[i] = y_[i];
+        if (torque != 0) {
+            // Vortex: velocity w·ẑ×d with w = τ/(r² + c²); moved by an exact rotation of d by w·dt.
+            const double dx = x_[i] - cx, dy = y_[i] - cy;
+            const double w = torque / (dx * dx + dy * dy + c2);
+            const double ca = std::cos(w * dt), sa = std::sin(w * dt);
+            ux_[i] = ux - w * dy; uy_[i] = uy + w * dx;
+            x_[i] = cx + ca * dx - sa * dy + ux * dt;
+            y_[i] = cy + sa * dx + ca * dy + uy * dt;
+        } else {
+            ux_[i] = ux; uy_[i] = uy;
+            x_[i] += ux * dt; y_[i] += uy * dt;
+        }
         th_[i] += (w_[i] + K * invN * dth_[i]) * dt;
         if (kick > 0) th_[i] += kick * gauss(rng_);
     }
@@ -140,9 +155,11 @@ RotationStats SimCPU::rotation() const {
         const double l = (ox_[i] - cx) * (uy_[i] - vy) - (oy_[i] - cy) * (ux_[i] - vx);
         st.Lnet += l;
         st.Labs += std::fabs(l);
+        st.I += (ox_[i] - cx) * (ox_[i] - cx) + (oy_[i] - cy) * (oy_[i] - cy);
     }
     st.Lnet /= n_;
     st.Labs /= n_;
+    st.I /= n_;
     st.valid = true;
     return st;
 }

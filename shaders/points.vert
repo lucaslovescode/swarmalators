@@ -11,6 +11,7 @@ uniform vec2 uView;      // canvas size in px
 uniform float uRadius;   // dot radius in px
 uniform int uMode;       // 0 world, 1 phase plot
 uniform vec4 uRect;      // phase plot rectangle in px (x, y, w, h)
+uniform float uFrame;    // rotating-frame angle α (view only; addition, user request): the view turns by α
 
 out vec2 vLocal;         // px offset from the dot center
 out vec3 vColor;
@@ -46,11 +47,14 @@ void main() {
     vec2 px;
     if (uMode == 1) {
         vec2 d = s.xy - uCam;
-        float phi = mod(atan(d.y, d.x), kTau);  // same φ as the order parameters (atan2 about the COM)
+        float phi = mod(atan(d.y, d.x) - uFrame, kTau);  // as the order parameters, minus the frame angle
         float th = mod(s.z, kTau);
         px = uRect.xy + vec2(phi / kTau * uRect.z, (1.0 - th / kTau) * uRect.w) + vLocal;
     } else {
-        px = uView * 0.5 + (s.xy - uCam) * uScale + vLocal;
+        vec2 d = s.xy - uCam;
+        float c = cos(uFrame), sn = sin(uFrame);
+        d = vec2(c * d.x + sn * d.y, -sn * d.x + c * d.y);  // rotate by −α into the rotating frame
+        px = uView * 0.5 + d * uScale + vLocal;
     }
     gl_Position = vec4(px.x / uView.x * 2.0 - 1.0, 1.0 - px.y / uView.y * 2.0, 0.0, 1.0);
 

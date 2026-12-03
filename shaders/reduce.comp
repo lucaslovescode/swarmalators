@@ -4,15 +4,16 @@
 // motion[i] = (x0, y0, ẋ, ẏ): start position and velocity of the step that made state[i].
 // Run as four dispatches with a storage barrier between them:
 //   pass 0 (ceil(N/256) groups): partial[g].A = Σ (x, y, x0, y0)
-//                                partial[g].B = Σ (ẋ, ẏ, 0, 0)
+//                                partial[g].B = Σ (ẋ, ẏ, |x0|², 0)
 //   pass 1 (1 group):            result[0]    = (COM x, COM y, COM x0, COM y0)
-//                                result[3]    = (mean ẋ, mean ẏ, uMotion, 0)
+//                                result[3]    = (mean ẋ, mean ẏ, uMotion, I),
+//                                I = mean |x0 − COM0|² = mean |x0|² − |COM0|² (moment of inertia per particle)
 //   pass 2 (ceil(N/256) groups): partial[g].A = Σ (Re, Im e^{i(φ+θ)}, Re, Im e^{i(φ−θ)})
 //                                partial[g].B = Σ (cos θ, sin θ, l, |l|)   with φ about the COM,
 //                                l = (x0 − COM0) × (v − mean v)
 //   pass 3 (1 group):            result[1] = ΣA / N, result[2] = ΣB / N
 // The CPU takes the magnitudes: S+ = |result[1].xy|, S− = |result[1].zw|, R = |result[2].xy|;
-// Lnet = result[2].z, Labs = result[2].w (valid when result[3].z ≠ 0).
+// Lnet = result[2].z, Labs = result[2].w, I = result[3].w (valid when result[3].z ≠ 0).
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer State { vec4 state[]; };
@@ -51,7 +52,7 @@ void main() {
             if (uPass == 0) {
                 vec4 m = uMotion != 0 ? motion[i] : vec4(0.0);
                 a = vec4(s.xy, m.xy);
-                b = vec4(m.zw, 0.0, 0.0);
+                b = vec4(m.zw, dot(m.xy, m.xy), 0.0);
             } else {
                 vec2 d = s.xy - result[0].xy;
                 float len = length(d);
@@ -87,7 +88,8 @@ void main() {
             float invN = 1.0 / float(max(uN, 1));
             if (uPass == 1) {
                 result[0] = sA[0] * invN;
-                result[3] = vec4(sB[0].xy * invN, float(uMotion), 0.0);
+                vec2 com0 = sA[0].zw * invN;
+                result[3] = vec4(sB[0].xy * invN, float(uMotion), max(sB[0].z * invN - dot(com0, com0), 0.0));
             } else {
                 result[1] = sA[0] * invN;
                 result[2] = sB[0] * invN;
