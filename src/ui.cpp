@@ -845,6 +845,10 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         full.push_back({"  frame Ω ", m, pal::muted});
         full.push_back({TextFormat("%+.3f", h.frameOmega), m, pal::fg});
     }
+    if (h.sigma > 0) {
+        full.push_back({"  locked ", m, pal::muted});
+        full.push_back({TextFormat("%.2f", h.locked), m, pal::fg});
+    }
     if (h.dt != model::kDt) {
         full.push_back({"  dt ", m, pal::muted});
         full.push_back({TextFormat("%.3f", h.dt), m, pal::fg});
@@ -879,6 +883,20 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         rot.push_back({h.rotValid && h.Labs > 0 ? TextFormat("%+.0e", h.Lnet / h.Labs) : "–", m, pal::fg});
     }
     DrawRun(rot, canvas.x + Px(16), y0 - lineH);
+    float extra = 0;  // lines stacked above the angular-momentum line
+    if (h.colorMode != 0) {
+        // Color scale for the frequency color modes: blue (low) – gray (mean) – red (high)
+        const float ly = y0 - 2 * lineH;
+        float lx = canvas.x + Px(16);
+        lx = DrawRun({{h.colorMode == 1 ? "color ω " : "color dθ/dt ", m, pal::muted},
+                       {TextFormat("%+.2g ", h.freqCenter - h.freqScale), m, pal::fg}}, lx, ly);
+        const float bw = Px(90), bh = Px(6), by = ly + m->baseSize / 2.f - bh / 2;
+        const Color mid = {0x8a, 0x90, 0xa6, 255}, blue = {0x33, 0x8c, 0xed, 255}, red = {0xeb, 0x62, 0x63, 255};
+        DrawRectangleGradientH((int)lx, (int)by, (int)(bw / 2), (int)bh, blue, mid);
+        DrawRectangleGradientH((int)(lx + bw / 2), (int)by, (int)(bw / 2), (int)bh, mid, red);
+        DrawRun({{TextFormat(" %+.2g", h.freqCenter + h.freqScale), m, pal::fg}}, lx + bw, ly);
+        extra = lineH;
+    }
     // Phase 4 performance line, above the order parameters
     const std::vector<Piece> perf = {
         {TextFormat("%.0f", h.fps), m, pal::fg}, {" fps  ", m, pal::muted},
@@ -887,7 +905,7 @@ void UiHud(Rectangle canvas, const HudValues& h) {
         {h.stepMs > 0 ? TextFormat("%.2f ms", h.stepMs) : "–", m, pal::fg},
         {h.gpu ? "/step (GPU)" : "/step (CPU)", m, pal::muted},
     };
-    DrawRun(perf, canvas.x + Px(16), y0 - 2 * lineH);
+    DrawRun(perf, canvas.x + Px(16), y0 - 2 * lineH - extra);
 }
 
 float UiPx(float cssPx) { return Px(cssPx); }
@@ -976,6 +994,20 @@ void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaVali
         if (P.dtOn) SliderCtrl(x, y, w, "Time step dt", P.dt, kRangeDt.mn, kRangeDt.mx, kRangeDt.step, 3, true, &P.dtOn);
         else CheckRow(x, y, "Time step dt (0.05)", P.dtOn);
     } else if (gMenuTab == 1) {
+        auto choice = [&](const char* label, const char* const* names, int n, int& v) {
+            Text(F.body13, label, x, y + Px(1), pal::fg);
+            y += Px(kCtrlLabelH) + Px(kCtrlGap);
+            const float bw = (w - (n - 1) * Px(kBtnGap)) / n, bh = Px(26);
+            bool changed = false;
+            for (int k = 0; k < n; k++)
+                if (Button({x + k * (bw + Px(kBtnGap)), y, bw, bh}, names[k], v == k, TEXT_ALIGN_CENTER)) { v = k; changed = true; }
+            y += bh + Px(kMenuItemGap);
+            return changed;
+        };
+        const char* colorNames[3] = {"Phase θ", "Frequency ω", "Rate dθ/dt"};
+        choice("Color particles by", colorNames, 3, s.colorMode);
+        const char* plotNames[3] = {"θ vs φ", "dθ/dt vs ω", "r vs ω"};
+        if (choice("Inset plot (V)", plotNames, 3, s.plotType)) s.phasePlot = true;
         CheckRow(x, y, "Order-parameter chart (C)", s.strip);
         y += Px(kMenuItemGap);
         // Co-rotating frame (view only): turns with the swarm's mean angular velocity Ω = L / I
@@ -1251,27 +1283,48 @@ float UiRampPlot(Rectangle canvas, const std::vector<RampSample>& log, const Ram
     return H + margin;
 }
 
-Rectangle UiPhasePlotFrame(Rectangle canvas) {
+Rectangle UiPhasePlotFrame(Rectangle canvas, int type, double center, double scale, double rMax) {
     const Font& m = F.mono11;
     const float size = Px(model::kPhasePlotPx), margin = Px(model::kPhasePlotMargin);
     const Rectangle box = {canvas.x + canvas.width - margin - size, canvas.y + margin, size, size};
     DrawRectangleRec(box, Fade(pal::panel, 0.92f));
     DrawRectangleLinesEx(box, 1, pal::line);
+    // Tick labels: (φ, θ) uses 0 / π / 2π on both axes; frequency axes center ± scale; radius 0..rMax
+    char xt[3][16], yt[3][16];
+    const char* title;
+    const char *xn, *yn;
+    if (type == 0) {
+        for (int k = 0; k < 3; k++) { std::snprintf(xt[k], 16, "%s", k == 0 ? "0" : k == 1 ? "π" : "2π"); std::memcpy(yt[k], xt[k], 16); }
+        title = "θ vs φ (angle about COM)"; xn = "φ"; yn = "θ";
+    } else {
+        for (int k = 0; k < 3; k++) std::snprintf(xt[k], 16, "%+.2g", center + (k - 1) * scale);
+        if (type == 1) {
+            for (int k = 0; k < 3; k++) std::snprintf(yt[k], 16, "%+.2g", center + (k - 1) * scale);
+            title = "dθ/dt (smoothed) vs ω: locking"; xn = "ω"; yn = "θ'";
+        } else {
+            for (int k = 0; k < 3; k++) std::snprintf(yt[k], 16, "%.2g", rMax * k / 2);
+            title = "|x − COM| vs ω"; xn = "ω"; yn = "r";
+        }
+    }
+    float yw = 0;
+    for (auto& t : yt) yw = std::fmax(yw, TextW(m, t));
     // plot area, leaving room for the tick labels on the left and bottom and a title on top
-    const float padL = TextW(m, "2π") + Px(10), padB = m.baseSize + Px(10), padT = m.baseSize + Px(10),
-                padR = Px(10);
+    const float padL = yw + Px(10), padB = m.baseSize + Px(10), padT = m.baseSize + Px(10), padR = Px(14);
     const Rectangle r = {box.x + padL, box.y + padT, box.width - padL - padR, box.height - padT - padB};
     DrawRectangleLinesEx(r, 1, pal::line);
     DrawLineEx({r.x + r.width / 2, r.y}, {r.x + r.width / 2, r.y + r.height}, 1, Fade(pal::line, 0.6f));
     DrawLineEx({r.x, r.y + r.height / 2}, {r.x + r.width, r.y + r.height / 2}, 1, Fade(pal::line, 0.6f));
-    Text(m, "θ vs φ (angle about COM)", box.x + Px(8), box.y + Px(5), pal::muted);
-    const char* ticks[3] = {"0", "π", "2π"};
+    if (type == 1)  // θ̇ = ω: where unlocked (free-running) particles sit
+        DrawLineEx({r.x, r.y + r.height}, {r.x + r.width, r.y}, 1, Fade(pal::muted, 0.5f));
+    Text(m, title, box.x + Px(8), box.y + Px(5), pal::muted);
     for (int k = 0; k < 3; k++) {
         const float fx = r.x + r.width * k / 2.f, fy = r.y + r.height * (1 - k / 2.f);
-        Text(m, ticks[k], fx - TextW(m, ticks[k]) / 2, r.y + r.height + Px(3), pal::muted);
-        Text(m, ticks[k], r.x - Px(4) - TextW(m, ticks[k]), fy - m.baseSize / 2.f, pal::muted);
+        const float xw = TextW(m, xt[k]);
+        Text(m, xt[k], std::clamp(fx - xw / 2, box.x + Px(2), box.x + box.width - Px(2) - xw), r.y + r.height + Px(3),
+             pal::muted);
+        Text(m, yt[k], r.x - Px(4) - TextW(m, yt[k]), fy - m.baseSize / 2.f, pal::muted);
     }
-    Text(m, "φ", r.x + r.width * 0.75f - TextW(m, "φ") / 2, r.y + r.height + Px(3), pal::fg);
-    Text(m, "θ", r.x - Px(4) - TextW(m, "θ"), r.y + r.height * 0.75f - m.baseSize / 2.f, pal::fg);
+    Text(m, xn, r.x + r.width * 0.75f - TextW(m, xn) / 2, r.y + r.height + Px(3), pal::fg);
+    Text(m, yn, r.x - Px(4) - TextW(m, yn), r.y + r.height * 0.75f - m.baseSize / 2.f, pal::fg);
     return r;
 }

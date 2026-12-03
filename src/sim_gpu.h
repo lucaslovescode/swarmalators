@@ -15,6 +15,7 @@ struct GpuStats {
     double comX = 0, comY = 0;
     OrderParams op;
     RotationStats rot;  // angular momentum of the last completed step
+    FreqStats freq;     // smoothed effective frequency: mean and locked fraction (tolerance from Reduce)
 };
 
 class SimGPU {
@@ -50,9 +51,12 @@ public:
     void SetTorque(double torque) { torque_ = torque; }
     // Read the current state back as 4·N floats (x, y, θ, ω per agent). Synchronizes: tests only.
     void Readback(std::vector<float>& out) const;
+    // Per-particle extras, 4 floats each: (species, smoothed θ̇, 0, 0).
+    void ReadbackAux(std::vector<float>& out) const;
 
     // Queue the COM/order-parameter reduction of the current state (call once per frame).
-    void Reduce();
+    // lockTol: tolerance on |θ̇ − mean θ̇| for the locked fraction (GpuStats::freq).
+    void Reduce(double lockTol = 0.0);
     // Latest finished reduction (1–2 frames old, never blocks). False until one has arrived
     // for the current state generation (i.e. since the last Upload).
     bool Stats(GpuStats& out);
@@ -64,6 +68,11 @@ public:
     double StepMs();
 
     // Draw the particles into the currently bound render target (canvas of W×H px).
+    // Dot color and inset plot type (see points.vert): colorMode 0 phase, 1 ω, 2 θ̇ on center ± scale;
+    // plot 0 (φ, θ), 1 θ̇ vs ω, 2 |x − COM| vs ω (radius axis 0..rMax).
+    void SetLook(int colorMode, double center, double scale, int plot, double rMax) {
+        colorMode_ = colorMode; freqCenter_ = center; freqScale_ = scale; plot_ = plot; rMax_ = rMax;
+    }
     // frameAngle: rotating-frame angle α (view only), the world turned by −α about the camera.
     void Draw(double camX, double camY, double scale, int W, int H, double radiusPx, double frameAngle = 0);
     // (φ, θ) scatter into the rectangle (x, y, w, h) px of a W×H target: φ = angle about (comX, comY)
@@ -90,8 +99,12 @@ private:
     int locN_ = -1, locDt_ = -1, locJ_ = -1, locK_ = -1, locF_ = -1, locR_ = -1, locMouse_ = -1,
         locCursorOn_ = -1, locRowBegin_ = -1, locRowEnd_ = -1, locNoise_ = -1, locNoiseSeed_ = -1,
         locTorque_ = -1, locTorqueCore2_ = -1;
-    int rlocN_ = -1, rlocPass_ = -1, rlocGroups_ = -1, rlocMotion_ = -1;
-    int dlocCam_ = -1, dlocScale_ = -1, dlocView_ = -1, dlocRadius_ = -1, dlocMode_ = -1, dlocRect_ = -1, dlocFrame_ = -1;
+    int rlocN_ = -1, rlocPass_ = -1, rlocGroups_ = -1, rlocMotion_ = -1, rlocLockTol_ = -1, locFreqAlpha_ = -1;
+    int dlocCam_ = -1, dlocScale_ = -1, dlocView_ = -1, dlocRadius_ = -1, dlocMode_ = -1, dlocRect_ = -1, dlocFrame_ = -1,
+        dlocColorMode_ = -1, dlocFreqCenter_ = -1, dlocFreqScale_ = -1, dlocPlot_ = -1, dlocRMax_ = -1;
+    int colorMode_ = 0, plot_ = 0;
+    double freqCenter_ = 0, freqScale_ = 1, rMax_ = 2;
+    void ApplyLook();  // look uniforms + aux binding, for both draw modes
     double eta_ = 0;
     double torque_ = 0;
     unsigned int stepCounter_ = 0;  // completed steps, seeds the phase noise
@@ -103,6 +116,7 @@ private:
     int n_ = 0;
     int rowsDone_ = 0;  // rows of the in-progress step already written to buf_[1 - cur_]
     unsigned int partials_ = 0;
+    unsigned int aux_ = 0;  // vec4 per particle: (species, smoothed θ̇, 0, 0); only step invocation i writes aux[i]
     unsigned int hist_ = 0;          // snapshot storage
     long long histBytes_ = 0;
     int histCap_ = 0;

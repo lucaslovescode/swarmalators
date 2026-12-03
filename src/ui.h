@@ -37,6 +37,8 @@ struct UiState {
     bool trails = false;
     bool phasePlot = false;  // (φ, θ) inset (addition, user request)
     bool strip = false;      // order-parameter strip chart (addition, user request)
+    int colorMode = 0;       // dots: 0 phase (the reference), 1 natural frequency ω, 2 smoothed θ̇ (addition)
+    int plotType = 0;        // inset: 0 (φ, θ), 1 θ̇ vs ω, 2 |x − COM| vs ω (addition)
     RampState ramp;
     // co-rotating frame (addition, user request; view only): the view turns at the swarm's Ω = L / I
     bool frameOn = false;
@@ -70,6 +72,10 @@ struct HudValues {
     bool rotValid = false;
     double Labs = 0, Lnet = 0;
     double zoom = 1;     // shown when ≠ 1 (live, not on the 10-frame refresh)
+    double sigma = 0;    // frequency spread: the locked fraction is shown when σ > 0
+    double locked = 0;   // fraction of particles with |θ̇ − ⟨θ̇⟩| < model::kLockTolFrac·σ
+    int colorMode = 0;   // non-phase color modes get a color-scale line
+    double freqCenter = 0, freqScale = 1;
     double eta = 0;      // phase noise, shown when > 0 (it changes the model)
     double torque = 0;   // torque drive τ; when != 0 the HUD shows L and τ
     double dt = model::kDt;  // shown when not the reference's
@@ -107,7 +113,8 @@ void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaVali
 Rectangle UiMenuRect();  // the button and open dropdown in screen px: not canvas (last frame)
 // (φ, θ) phase-plot inset, top-right of the canvas: draws the frame and axes, returns the plot area
 // the particles go in (φ = 0 → 2π left to right, θ = 0 → 2π bottom to top).
-Rectangle UiPhasePlotFrame(Rectangle canvas);
+// type 0: (φ, θ); 1: θ̇ vs ω; 2: |x − COM| vs ω. Frequency axes: center ± scale; radius axis 0..rMax.
+Rectangle UiPhasePlotFrame(Rectangle canvas, int type = 0, double center = 0, double scale = 1, double rMax = 1);
 float UiPx(float cssPx);  // CSS px × UI scale
 Texture2D UiDiscTexture();  // shared anti-aliased disc sprite (owned by the UI)
 // Step J ('J'), K ('K') or σ ('S') by one slider step (dir = ±1), same as its − / + buttons.

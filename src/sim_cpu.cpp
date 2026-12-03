@@ -36,6 +36,7 @@ void SimCPU::setFreqs(double sigma) {
         const double g = std::sqrt(-2 * std::log(u + model::kGaussEps)) * std::cos(kTau * v);
         w_[i] = g * sigma;
     }
+    rate_ = w_;  // the smoothed θ̇ starts at ω
 }
 
 void SimCPU::step(double dt, double J, double K, double F, double R, const CursorInput& cursor, double eta,
@@ -69,6 +70,7 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
 
     const bool on = cursor.active && F > 0;
     const double kick = eta > 0 ? eta * std::sqrt(dt) : 0.0;  // Euler–Maruyama: η·sqrt(dt)·ξ
+    const double alpha = model::FreqSmoothAlpha(dt);
     std::normal_distribution<double> gauss(0.0, 1.0);
     double cx = 0, cy = 0;  // vortex center: COM of the start positions
     if (torque != 0) { centerOfMass(cx, cy); }
@@ -96,7 +98,9 @@ void SimCPU::step(double dt, double J, double K, double F, double R, const Curso
             ux_[i] = ux; uy_[i] = uy;
             x_[i] += ux * dt; y_[i] += uy * dt;
         }
-        th_[i] += (w_[i] + K * invN * dth_[i]) * dt;
+        const double drift = w_[i] + K * invN * dth_[i];
+        th_[i] += drift * dt;
+        rate_[i] += alpha * (drift - rate_[i]);
         if (kick > 0) th_[i] += kick * gauss(rng_);
     }
     motion_ = true;
@@ -124,6 +128,16 @@ void SimCPU::centerOfMass(double& mx, double& my) const {
     mx = 0; my = 0;
     for (int i = 0; i < n_; i++) { mx += x_[i]; my += y_[i]; }
     if (n_ > 0) { mx /= n_; my /= n_; }
+}
+
+FreqStats SimCPU::freqStats(double tol) const {
+    FreqStats f;
+    if (n_ == 0) return f;
+    for (double r : rate_) f.mean += r;
+    f.mean /= n_;
+    for (double r : rate_) f.locked += std::fabs(r - f.mean) < tol ? 1 : 0;
+    f.locked /= n_;
+    return f;
 }
 
 OrderParams SimCPU::orderParams() const {

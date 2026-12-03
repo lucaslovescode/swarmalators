@@ -14,7 +14,7 @@
 namespace {
 
 constexpr int kLocalSize = 256;  // must match local_size_x in step.comp / reduce.comp
-constexpr int kResultVec4 = 4;   // reduce.comp result[] size
+constexpr int kResultVec4 = 5;   // reduce.comp result[] size
 constexpr double kTimerSmoothing = 0.2;
 constexpr long long kInitialRows = 8192;  // rows per frame before the first timer result at a new N
 
@@ -81,6 +81,7 @@ void SimGPU::Release() {
         if (b) { rlUnloadShaderBuffer(b); b = 0; }
     motionValid_ = false;
     if (partials_) { rlUnloadShaderBuffer(partials_); partials_ = 0; }
+    if (aux_) { rlUnloadShaderBuffer(aux_); aux_ = 0; }
     n_ = 0;
     cur_ = 0;
 }
@@ -118,6 +119,8 @@ bool SimGPU::Load() {
     rlocPass_ = rlGetLocationUniform(reduceProg_, "uPass");
     rlocGroups_ = rlGetLocationUniform(reduceProg_, "uGroups");
     rlocMotion_ = rlGetLocationUniform(reduceProg_, "uMotion");
+    rlocLockTol_ = rlGetLocationUniform(reduceProg_, "uLockTol");
+    locFreqAlpha_ = rlGetLocationUniform(stepProg_, "uFreqAlpha");
     dlocCam_ = rlGetLocationUniform(drawProg_, "uCam");
     dlocScale_ = rlGetLocationUniform(drawProg_, "uScale");
     dlocView_ = rlGetLocationUniform(drawProg_, "uView");
@@ -125,6 +128,11 @@ bool SimGPU::Load() {
     dlocMode_ = rlGetLocationUniform(drawProg_, "uMode");
     dlocRect_ = rlGetLocationUniform(drawProg_, "uRect");
     dlocFrame_ = rlGetLocationUniform(drawProg_, "uFrame");
+    dlocColorMode_ = rlGetLocationUniform(drawProg_, "uColorMode");
+    dlocFreqCenter_ = rlGetLocationUniform(drawProg_, "uFreqCenter");
+    dlocFreqScale_ = rlGetLocationUniform(drawProg_, "uFreqScale");
+    dlocPlot_ = rlGetLocationUniform(drawProg_, "uPlot");
+    dlocRMax_ = rlGetLocationUniform(drawProg_, "uRMax");
 
     vao_ = rlLoadVertexArray();  // empty VAO: core profile needs one bound to draw
     for (auto& s : ring_) s.result = rlLoadShaderBuffer(kResultVec4 * 4 * sizeof(float), nullptr, RL_DYNAMIC_READ);
@@ -154,7 +162,8 @@ void SimGPU::Upload(const SimCPU& cpu) {
         Release();
         for (auto& b : buf_) b = rlLoadShaderBuffer((unsigned)(data.size() * sizeof(float)), nullptr, RL_DYNAMIC_COPY);
         for (auto& b : motion_) b = rlLoadShaderBuffer((unsigned)(data.size() * sizeof(float)), nullptr, RL_DYNAMIC_COPY);
-        partials_ = rlLoadShaderBuffer(Groups(N) * 2 * 4 * sizeof(float), nullptr, RL_DYNAMIC_COPY);
+        partials_ = rlLoadShaderBuffer(Groups(N) * 3 * 4 * sizeof(float), nullptr, RL_DYNAMIC_COPY);
+        aux_ = rlLoadShaderBuffer((unsigned)(data.size() * sizeof(float)), nullptr, RL_DYNAMIC_COPY);
         n_ = N;
         perRowMs_ = 0;  // cost per row scales with N: re-measure
         histCap_ = (int)std::min<long long>(model::kHistoryMaxSnapshots, histBytes_ / (16ll * N));
@@ -164,6 +173,11 @@ void SimGPU::Upload(const SimCPU& cpu) {
     motionValid_ = false;
     stepCounter_ = 0;  // noise = hash(particle, steps since this upload): reproducible per state
     rlUpdateShaderBuffer(buf_[cur_], data.data(), (unsigned)(data.size() * sizeof(float)), 0);
+    {
+        std::vector<float> aux(4 * (size_t)N, 0.0f);
+        for (int i = 0; i < N; i++) aux[4 * i + 1] = (float)cpu.rate()[i];
+        rlUpdateShaderBuffer(aux_, aux.data(), (unsigned)(aux.size() * sizeof(float)), 0);
+    }
     generation_++;
     statsValid_ = false;
 }
@@ -173,6 +187,10 @@ void SimGPU::SetOmega(const std::vector<double>& w) {
     Readback(data);
     for (int i = 0; i < n_ && i < (int)w.size(); i++) data[4 * i + 3] = (float)w[i];
     rlUpdateShaderBuffer(buf_[cur_], data.data(), (unsigned)(data.size() * sizeof(float)), 0);
+    std::vector<float> aux;  // the smoothed θ̇ restarts at the new ω (as SimCPU::setFreqs does)
+    ReadbackAux(aux);
+    for (int i = 0; i < n_ && i < (int)w.size(); i++) aux[4 * i + 1] = (float)w[i];
+    rlUpdateShaderBuffer(aux_, aux.data(), (unsigned)(aux.size() * sizeof(float)), 0);
     rowsDone_ = 0;  // restart a partial step so every row of it uses the new ω
 }
 
@@ -219,6 +237,8 @@ int SimGPU::RunRows(long long rows, double dt, double J, double K, double F, dou
     rlSetUniform(locCursorOn_, &on, RL_SHADER_UNIFORM_INT, 1);
     const float noise = eta_ > 0 ? (float)(eta_ * std::sqrt(dt)) : 0.0f;  // Euler–Maruyama: η·sqrt(dt)
     rlSetUniform(locNoise_, &noise, RL_SHADER_UNIFORM_FLOAT, 1);
+    const float alpha = (float)model::FreqSmoothAlpha(dt);
+    rlSetUniform(locFreqAlpha_, &alpha, RL_SHADER_UNIFORM_FLOAT, 1);
     const float torque = (float)torque_, core2 = (float)(model::kTorqueCore * model::kTorqueCore);
     rlSetUniform(locTorque_, &torque, RL_SHADER_UNIFORM_FLOAT, 1);
     rlSetUniform(locTorqueCore2_, &core2, RL_SHADER_UNIFORM_FLOAT, 1);
@@ -233,6 +253,7 @@ int SimGPU::RunRows(long long rows, double dt, double J, double K, double F, dou
         rlBindShaderBuffer(buf_[cur_], 0);
         rlBindShaderBuffer(buf_[1 - cur_], 1);
         rlBindShaderBuffer(motion_[1 - cur_], 4);
+        rlBindShaderBuffer(aux_, 5);
         rlComputeShaderDispatch(Groups(end - begin), 1, 1);
         // Make the writes visible to the next dispatch, the reduction and the draw.
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -304,7 +325,14 @@ void SimGPU::Readback(std::vector<float>& out) const {
     rlReadShaderBuffer(buf_[cur_], out.data(), (unsigned)(out.size() * sizeof(float)), 0);
 }
 
-void SimGPU::Reduce() {
+void SimGPU::ReadbackAux(std::vector<float>& out) const {
+    out.resize(4 * (size_t)n_);
+    if (n_ == 0) return;
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    rlReadShaderBuffer(aux_, out.data(), (unsigned)(out.size() * sizeof(float)), 0);
+}
+
+void SimGPU::Reduce(double lockTol) {
     if (!reduceProg_ || n_ == 0) return;
     Slot& slot = ring_[ringNext_];
     if (slot.fence) { glDeleteSync((GLsync)slot.fence); slot.fence = nullptr; }  // unread: superseded
@@ -315,8 +343,11 @@ void SimGPU::Reduce() {
     rlSetUniform(rlocGroups_, &groups, RL_SHADER_UNIFORM_INT, 1);
     const int motion = motionValid_ ? 1 : 0;
     rlSetUniform(rlocMotion_, &motion, RL_SHADER_UNIFORM_INT, 1);
+    const float tol = (float)lockTol;
+    rlSetUniform(rlocLockTol_, &tol, RL_SHADER_UNIFORM_FLOAT, 1);
     rlBindShaderBuffer(buf_[cur_], 0);
     rlBindShaderBuffer(motion_[cur_], 4);
+    rlBindShaderBuffer(aux_, 5);
     rlBindShaderBuffer(partials_, 2);
     rlBindShaderBuffer(slot.result, 3);
     for (int pass = 0; pass < 4; pass++) {
@@ -355,11 +386,23 @@ bool SimGPU::Stats(GpuStats& out) {
         stats_.rot.Lnet = r[10];
         stats_.rot.Labs = r[11];
         stats_.rot.I = r[15];
+        stats_.freq.mean = r[16];
+        stats_.freq.locked = r[17];
         statsValid_ = true;
         break;
     }
     out = stats_;
     return statsValid_;
+}
+
+void SimGPU::ApplyLook() {
+    const float c = (float)freqCenter_, sc = (float)std::max(freqScale_, 1e-6), rm = (float)std::max(rMax_, 1e-6);
+    rlSetUniform(dlocColorMode_, &colorMode_, RL_SHADER_UNIFORM_INT, 1);
+    rlSetUniform(dlocFreqCenter_, &c, RL_SHADER_UNIFORM_FLOAT, 1);
+    rlSetUniform(dlocFreqScale_, &sc, RL_SHADER_UNIFORM_FLOAT, 1);
+    rlSetUniform(dlocPlot_, &plot_, RL_SHADER_UNIFORM_INT, 1);
+    rlSetUniform(dlocRMax_, &rm, RL_SHADER_UNIFORM_FLOAT, 1);
+    rlBindShaderBuffer(aux_, 5);
 }
 
 void SimGPU::Draw(double camX, double camY, double scale, int W, int H, double radiusPx, double frameAngle) {
@@ -377,6 +420,7 @@ void SimGPU::Draw(double camX, double camY, double scale, int W, int H, double r
     const float fa = (float)frameAngle;
     rlSetUniform(dlocMode_, &mode, RL_SHADER_UNIFORM_INT, 1);
     rlSetUniform(dlocFrame_, &fa, RL_SHADER_UNIFORM_FLOAT, 1);
+    ApplyLook();
     rlBindShaderBuffer(buf_[cur_], 0);
     rlEnableVertexArray(vao_);
     rlDisableBackfaceCulling();  // quad winding flips with the y-down mapping
@@ -404,6 +448,7 @@ void SimGPU::DrawPhasePlot(double comX, double comY, float x, float y, float w, 
     rlSetUniform(dlocRect_, rect, RL_SHADER_UNIFORM_VEC4, 1);
     const float fa = (float)frameAngle;
     rlSetUniform(dlocFrame_, &fa, RL_SHADER_UNIFORM_FLOAT, 1);
+    ApplyLook();
     rlBindShaderBuffer(buf_[cur_], 0);
     rlEnableVertexArray(vao_);
     rlDisableBackfaceCulling();

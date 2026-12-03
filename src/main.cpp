@@ -62,6 +62,8 @@ struct Args {
     double dt = model::kDt;       // time step: initial GUI value and the sweep's
     bool phasePlot = false;       // dev: start with the (φ, θ) inset on
     bool strip = false;           // dev: start with the strip chart on
+    int colorMode = 0, plotType = 0;  // dev: --color 0|1|2, --plot 0|1|2
+    double sigma = -1;            // dev: --sigma S (after the preset)
     std::string ramp;             // dev: --ramp P:FROM:TO:RATE starts a parameter ramp (P = K, J or tau)
     bool frameOn = false;         // --corotate: start in the co-rotating frame
     std::string csv;
@@ -121,6 +123,9 @@ Args ParseArgs(int argc, char** argv) {
             a.torque = std::clamp(std::atof(next()), -model::kTorqueMax, model::kTorqueMax);
         else if (!std::strcmp(s, "--phase-plot")) a.phasePlot = true;
         else if (!std::strcmp(s, "--strip")) a.strip = true;
+        else if (!std::strcmp(s, "--color")) a.colorMode = std::clamp(std::atoi(next()), 0, 2);
+        else if (!std::strcmp(s, "--plot")) { a.plotType = std::clamp(std::atoi(next()), 0, 2); a.phasePlot = true; }
+        else if (!std::strcmp(s, "--sigma")) a.sigma = std::clamp(std::atof(next()), 0.0, 2.0);
         else if (!std::strcmp(s, "--ramp")) a.ramp = next();
         else if (!std::strcmp(s, "--corotate")) a.frameOn = true;
         else if (!std::strcmp(s, "--steps")) a.sweepSteps = std::atoi(next());
@@ -143,7 +148,7 @@ Args ParseArgs(int argc, char** argv) {
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
                         "  --ui-scale S      text/panel scale (default: the monitor's DPI scale, e.g. 1.25)\n"
-                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F] [--phase-plot] [--strip] [--corotate] [--ramp P:FROM:TO:RATE]\n");
+                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F] [--phase-plot] [--plot T] [--color C] [--sigma S] [--strip] [--corotate] [--ramp P:FROM:TO:RATE]\n");
             std::exit(0);
         }
     }
@@ -584,6 +589,34 @@ int RunValidate(const Args& args) {
     }
     allOk = allOk && dtOk;
 
+    // Smoothed effective frequency θ̇ (aux.y) and its reduction: GPU vs CPU after a few steps, σ > 0.
+    bool freqOk = true;
+    {
+        const int nSteps = 5;
+        const double sigma = 0.5, tol = model::kLockTolFrac * sigma;
+        SimCPU cpu(args.seed + 41);
+        cpu.init(2000, sigma);
+        cpu.quantizeToFloat();
+        gpu.Upload(cpu);
+        for (int k = 0; k < nSteps; k++) cpu.step(model::kDt, 0.1, 1.0, def.F, def.R, CursorInput{});
+        gpu.Step(nSteps, model::kDt, 0.1, 1.0, def.F, def.R, CursorInput{});
+        std::vector<float> aux;
+        gpu.ReadbackAux(aux);
+        double maxErr = 0;
+        for (int i = 0; i < cpu.N(); i++) maxErr = std::max(maxErr, std::fabs(aux[4 * i + 1] - cpu.rate()[i]));
+        gpu.Reduce(tol);
+        gpu.Finish();
+        GpuStats got;
+        const FreqStats want = cpu.freqStats(tol);
+        const bool have = gpu.Stats(got);
+        const double meanErr = have ? std::fabs(got.freq.mean - want.mean) : 1e9;
+        const double lockErr = have ? std::fabs(got.freq.locked - want.locked) : 1e9;
+        freqOk = maxErr < kOneStepTol && meanErr < kOneStepTol && lockErr <= 3.0 / cpu.N();  // boundary cases may flip
+        std::printf("effective frequency, sigma=0.5, K=1, %d steps: max |dθ̇| %.1e, mean %.1e, locked %.4f vs %.4f  %s\n",
+                    nSteps, maxErr, meanErr, have ? got.freq.locked : 0.0, want.locked, freqOk ? "PASS" : "FAIL");
+    }
+    allOk = allOk && freqOk;
+
     // Rewind snapshots: restore must be exact, and re-running from a restored state must
     // reproduce the original trajectory bit for bit (same state + params -> same result).
     bool rewindOk = true;
@@ -670,6 +703,16 @@ struct HueLut {
     Color c[360];
     HueLut() { for (int h = 0; h < 360; h++) c[h] = Hsl(h, model::kDotSat, model::kDotLight); }
 };
+
+// Diverging blue–gray–red for f in [−1, 1] (same as points.vert diverging())
+Color DivergingColor(double f) {
+    f = std::clamp(f, -1.0, 1.0);
+    const Color mid = {0x8a, 0x90, 0xa6, 255}, blue = {0x33, 0x8c, 0xed, 255}, red = {0xeb, 0x62, 0x63, 255};
+    const Color e = f < 0 ? blue : red;
+    const double t = std::fabs(f);
+    auto lerp = [t](unsigned char a, unsigned char b) { return (unsigned char)std::lround(a + (b - a) * t); };
+    return {lerp(mid.r, e.r), lerp(mid.g, e.g), lerp(mid.b, e.b), 255};
+}
 
 Color PhaseColor(const HueLut& lut, double th) {
     double h = std::fmod(th, kTau) / kTau * 360.0;
@@ -806,6 +849,7 @@ int main(int argc, char** argv) {
         ui.P.K = model::kPresets[args.shotPreset].K;
         ui.P.S = model::kPresetSigma;
     }
+    if (args.sigma >= 0) ui.P.S = args.sigma;
     ui.trails = args.shotTrails;
     ui.P.eta = args.eta;
     ui.P.etaOn = args.eta > 0;
@@ -815,6 +859,8 @@ int main(int argc, char** argv) {
     ui.P.dtOn = args.dt != model::kDt;
     ui.phasePlot = args.phasePlot;
     ui.strip = args.strip;
+    ui.colorMode = args.colorMode;
+    ui.plotType = args.plotType;
     if (!args.ramp.empty()) {
         char pn[8] = "";
         double f, t, r;
@@ -831,6 +877,7 @@ int main(int argc, char** argv) {
     // Co-rotating frame (view only): angle α of the live state, integrated from the measured Ω = L / I
     // in model time (frozen while paused). Each snapshot keeps its α, so rewinding shows it as it was.
     double frameAngle = 0;
+    double plotRMax = 2.0;          // radius axis of the |x − COM| vs ω plot (smoothed)
     std::vector<double> histAngle;  // α per history slot
     std::vector<double> histTime;   // model time per history slot (dt can change mid-run)
     double simTime = 0;             // model time since the last (re)initialization
@@ -1103,7 +1150,26 @@ int main(int argc, char** argv) {
             }
         }
         if (!ui.frameOn) frameAngle = 0;  // switching the frame on starts from the lab orientation
-        if (useGpu) gpu.Reduce();  // COM + order parameters of this frame's state, read back later
+        // Look: dot colors and frequency-plot axes. Frequency axes span mean ω ± max(3σ, 0.1); the radius axis
+        // follows 2.5·sqrt(I) (I = mean |x − COM|², smoothed).
+        const double lockTol = model::kLockTolFrac * std::max(ui.P.S, 1e-9);
+        double freqCenter = 0;
+        for (double w : sim.omega()) freqCenter += w;
+        freqCenter /= std::max(1, sim.N());
+        const double freqScale = std::max(3 * ui.P.S, 0.1);
+        {
+            const RotationStats rs = useGpu ? gpuStats.rot : sim.rotation();
+            if (rs.valid && rs.I > 0) plotRMax += (2.5 * std::sqrt(rs.I) - plotRMax) * 0.05;
+        }
+        if (useGpu) {
+            gpu.SetLook(ui.colorMode, freqCenter, freqScale, ui.plotType, plotRMax);
+            gpu.Reduce(lockTol);  // COM + order parameters of this frame's state, read back later
+        }
+        auto dotColor = [&](int i) {
+            if (ui.colorMode == 1) return DivergingColor((sim.omega()[i] - freqCenter) / freqScale);
+            if (ui.colorMode == 2) return DivergingColor((sim.rate()[i] - freqCenter) / freqScale);
+            return PhaseColor(lut, sim.theta()[i]);
+        };
         const double frameA = viewAngle();
 
         // --- draw the canvas (trails fade instead of clearing) ---
@@ -1122,7 +1188,6 @@ int main(int argc, char** argv) {
             } else {
                 const auto& X = sim.x();
                 const auto& Y = sim.y();
-                const auto& TH = sim.theta();
                 const Rectangle src = {0, 0, (float)dotTex.width, (float)dotTex.height};
                 const float d = (float)(2 * rad);
                 const double fc = std::cos(frameA), fs = std::sin(frameA);  // rotate by −α
@@ -1131,7 +1196,7 @@ int main(int argc, char** argv) {
                     const double sx = W / 2.0 + (fc * dx + fs * dy) * scale, sy = H / 2.0 + (-fs * dx + fc * dy) * scale;
                     if (sx < -10 || sy < -10 || sx > W + 10 || sy > H + 10) continue;
                     DrawTexturePro(dotTex, src, {(float)(sx - rad), (float)(sy - rad), d, d}, {0, 0}, 0,
-                                   PhaseColor(lut, TH[i]));
+                                   dotColor(i));
                 }
             }
         }
@@ -1164,7 +1229,7 @@ int main(int argc, char** argv) {
 
         // (φ, θ) phase plot inset (addition, user request): on screen, not in the canvas or screenshots
         if (ui.phasePlot) {
-            const Rectangle pr = UiPhasePlotFrame({0, 0, (float)W, (float)H});
+            const Rectangle pr = UiPhasePlotFrame({0, 0, (float)W, (float)H}, ui.plotType, freqCenter, freqScale, plotRMax);
             const double dotR = UiPx(model::kPhasePlotDotPx);
             if (useGpu) {
                 const double cx = gpuStats.comX, cy = gpuStats.comY;  // reduce.comp, 1–2 frames old
@@ -1176,14 +1241,25 @@ int main(int argc, char** argv) {
                 const Rectangle src = {0, 0, (float)dotTex.width, (float)dotTex.height};
                 const float d = (float)(2 * dotR);
                 for (int i = 0; i < sim.N(); i++) {
-                    double phi = std::fmod(std::atan2(sim.y()[i] - cy, sim.x()[i] - cx) - frameA, kTau);
-                    if (phi < 0) phi += kTau;
-                    double th = std::fmod(sim.theta()[i], kTau);
-                    if (th < 0) th += kTau;
-                    const float px = pr.x + (float)(phi / kTau) * pr.width;
-                    const float py = pr.y + (float)(1 - th / kTau) * pr.height;
-                    DrawTexturePro(dotTex, src, {px - (float)dotR, py - (float)dotR, d, d}, {0, 0}, 0,
-                                   PhaseColor(lut, sim.theta()[i]));
+                    double fx, fy;  // 0..1, y up (as points.vert)
+                    if (ui.plotType == 1) {
+                        fx = (sim.omega()[i] - freqCenter) / (2 * freqScale) + 0.5;
+                        fy = (sim.rate()[i] - freqCenter) / (2 * freqScale) + 0.5;
+                    } else if (ui.plotType == 2) {
+                        fx = (sim.omega()[i] - freqCenter) / (2 * freqScale) + 0.5;
+                        fy = std::hypot(sim.x()[i] - cx, sim.y()[i] - cy) / plotRMax;
+                    } else {
+                        double phi = std::fmod(std::atan2(sim.y()[i] - cy, sim.x()[i] - cx) - frameA, kTau);
+                        if (phi < 0) phi += kTau;
+                        double th = std::fmod(sim.theta()[i], kTau);
+                        if (th < 0) th += kTau;
+                        fx = phi / kTau;
+                        fy = th / kTau;
+                    }
+                    if (fx < 0 || fx > 1 || fy < 0 || fy > 1) continue;
+                    const float px = pr.x + (float)fx * pr.width;
+                    const float py = pr.y + (float)(1 - fy) * pr.height;
+                    DrawTexturePro(dotTex, src, {px - (float)dotR, py - (float)dotR, d, d}, {0, 0}, 0, dotColor(i));
                 }
             }
         }
@@ -1196,10 +1272,12 @@ int main(int argc, char** argv) {
                 hud.valid = true; hud.Splus = o.Splus; hud.Sminus = o.Sminus; hud.R = o.R;
                 const RotationStats rs = sim.rotation();
                 hud.rotValid = rs.valid; hud.Labs = rs.Labs; hud.Lnet = rs.Lnet;
+                hud.locked = sim.freqStats(lockTol).locked;
             } else if (gpu.Stats(gpuStats)) {
                 hud.valid = true;
                 hud.Splus = gpuStats.op.Splus; hud.Sminus = gpuStats.op.Sminus; hud.R = gpuStats.op.R;
                 hud.rotValid = gpuStats.rot.valid; hud.Labs = gpuStats.rot.Labs; hud.Lnet = gpuStats.rot.Lnet;
+                hud.locked = gpuStats.freq.locked;
             }
             const double now = GetTime();
             hud.fps = perfFrames / std::max(1e-6, now - perfT0);
@@ -1209,6 +1287,10 @@ int main(int argc, char** argv) {
             perfSteps = 0; perfFrames = 0; perfT0 = now;
         }
         hud.zoom = zoom;
+        hud.sigma = ui.P.S;
+        hud.colorMode = ui.colorMode;
+        hud.freqCenter = freqCenter;
+        hud.freqScale = freqScale;
         hud.eta = ui.P.EtaEff();
         hud.torque = ui.P.TorqueEff();
         hud.dt = ui.P.DtEff();

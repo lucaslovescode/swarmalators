@@ -28,6 +28,10 @@ struct RotationStats {
     double Omega() const { return I > 0 ? Lnet / I : 0.0; }
 };
 
+// Effective-frequency statistics (addition, see model::kFreqSmoothT): mean smoothed θ̇ and the fraction of
+// particles within tol of it (frequency-locked).
+struct FreqStats { double mean = 0, locked = 0; };
+
 class SimCPU {
 public:
     explicit SimCPU(uint64_t seed);
@@ -51,12 +55,14 @@ public:
     void centerOfMass(double& mx, double& my) const;
     OrderParams orderParams() const;
     RotationStats rotation() const;  // of the last step (see RotationStats)
+    FreqStats freqStats(double tol) const;
 
     int N() const { return n_; }
     const std::vector<double>& x() const { return x_; }
     const std::vector<double>& y() const { return y_; }
     const std::vector<double>& theta() const { return th_; }
     const std::vector<double>& omega() const { return w_; }
+    const std::vector<double>& rate() const { return rate_; }  // smoothed θ̇ (model::kFreqSmoothT)
 
 private:
     double uniform();  // [0, 1), like Math.random()
@@ -64,6 +70,7 @@ private:
     std::mt19937_64 rng_;
     int n_ = 0;
     std::vector<double> x_, y_, th_, w_;
+    std::vector<double> rate_;  // smoothed effective frequency θ̇ (a diagnostic; not in snapshots)
     std::vector<double> vx_, vy_, cs_, sn_, dth_;  // per-step scratch
     std::vector<double> ox_, oy_, ux_, uy_;        // last step: start positions and velocities
     bool motion_ = false;                          // ox_.. describe the step that made this state

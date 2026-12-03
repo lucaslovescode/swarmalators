@@ -12,22 +12,28 @@
 //                                partial[g].B = Σ (cos θ, sin θ, l, |l|)   with φ about the COM,
 //                                l = (x0 − COM0) × (v − mean v)
 //   pass 3 (1 group):            result[1] = ΣA / N, result[2] = ΣB / N
+// A third accumulator C (addition) carries the smoothed effective frequency θ̇ = aux.y:
+//   pass 0: C = (θ̇, 0, 0, 0)  → pass 1: result[4].x = mean θ̇
+//   pass 2: C = (|θ̇ − mean| < uLockTol, 0, 0, 0)  → pass 3: result[4].y = locked fraction
 // The CPU takes the magnitudes: S+ = |result[1].xy|, S− = |result[1].zw|, R = |result[2].xy|;
 // Lnet = result[2].z, Labs = result[2].w, I = result[3].w (valid when result[3].z ≠ 0).
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer State { vec4 state[]; };
-layout(std430, binding = 2) buffer Partials { vec4 partial[]; };  // 2 per group: A, B
-layout(std430, binding = 3) buffer Result { vec4 result[]; };     // 4 vec4
+layout(std430, binding = 2) buffer Partials { vec4 partial[]; };  // 3 per group: A, B, C
+layout(std430, binding = 3) buffer Result { vec4 result[]; };     // 5 vec4
 layout(std430, binding = 4) readonly buffer Motion { vec4 motion[]; };
+layout(std430, binding = 5) readonly buffer Aux { vec4 aux[]; };
 
 uniform int uN;
 uniform int uPass;
 uniform int uGroups;  // number of partials (passes 1 and 3)
 uniform int uMotion;  // motion[] belongs to the current state (a step has completed since the last load)
+uniform float uLockTol;  // frequency-lock tolerance on |θ̇ − mean θ̇|
 
 shared vec4 sA[256];
 shared vec4 sB[256];
+shared vec4 sC[256];
 
 void reduceShared(uint t) {
     for (uint stride = 128u; stride > 0u; stride >>= 1) {
@@ -35,6 +41,7 @@ void reduceShared(uint t) {
         if (t < stride) {
             sA[t] += sA[t + stride];
             sB[t] += sB[t + stride];
+            sC[t] += sC[t + stride];
         }
     }
     barrier();
@@ -44,7 +51,7 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint g = gl_WorkGroupID.x;
     int i = int(gl_GlobalInvocationID.x);
-    vec4 a = vec4(0.0), b = vec4(0.0);
+    vec4 a = vec4(0.0), b = vec4(0.0), c4 = vec4(0.0);
 
     if (uPass == 0 || uPass == 2) {
         if (i < uN) {
@@ -53,6 +60,7 @@ void main() {
                 vec4 m = uMotion != 0 ? motion[i] : vec4(0.0);
                 a = vec4(s.xy, m.xy);
                 b = vec4(m.zw, dot(m.xy, m.xy), 0.0);
+                c4 = vec4(aux[i].y, 0.0, 0.0, 0.0);
             } else {
                 vec2 d = s.xy - result[0].xy;
                 float len = length(d);
@@ -67,22 +75,27 @@ void main() {
                     l = r0.x * dv.y - r0.y * dv.x;
                 }
                 b = vec4(c, sn, l, abs(l));
+                c4 = vec4(abs(aux[i].y - result[4].x) < uLockTol ? 1.0 : 0.0, 0.0, 0.0, 0.0);
             }
         }
         sA[t] = a;
         sB[t] = b;
+        sC[t] = c4;
         reduceShared(t);
         if (t == 0u) {
-            partial[2u * g] = sA[0];
-            partial[2u * g + 1u] = sB[0];
+            partial[3u * g] = sA[0];
+            partial[3u * g + 1u] = sB[0];
+            partial[3u * g + 2u] = sC[0];
         }
     } else {  // passes 1 and 3: a single group folds the partials
         for (int k = int(t); k < uGroups; k += 256) {
-            a += partial[2 * k];
-            b += partial[2 * k + 1];
+            a += partial[3 * k];
+            b += partial[3 * k + 1];
+            c4 += partial[3 * k + 2];
         }
         sA[t] = a;
         sB[t] = b;
+        sC[t] = c4;
         reduceShared(t);
         if (t == 0u) {
             float invN = 1.0 / float(max(uN, 1));
@@ -90,9 +103,11 @@ void main() {
                 result[0] = sA[0] * invN;
                 vec2 com0 = sA[0].zw * invN;
                 result[3] = vec4(sB[0].xy * invN, float(uMotion), max(sB[0].z * invN - dot(com0, com0), 0.0));
+                result[4] = vec4(sC[0].x * invN, 0.0, 0.0, 0.0);
             } else {
                 result[1] = sA[0] * invN;
                 result[2] = sB[0] * invN;
+                result[4].y = sC[0].x * invN;
             }
         }
     }

@@ -88,6 +88,13 @@ constexpr double kDtStep = 0.005;
 // Large J or K make the forward-Euler step with dt = 0.05 coarse (|J|·dt, |K|·dt·⟨1/r⟩ per step).
 constexpr double kCouplingBoundMax = 10.0;
 
+// --- effective frequency (addition, user request): per-particle θ̇, smoothed ---
+// θ̇_i (drift ω_i + K/N Σ ..., without noise) averaged with an exponential moving average of time constant
+// kFreqSmoothT model time units. A particle counts as frequency-locked when |θ̇_i − ⟨θ̇⟩| < kLockTolFrac·σ.
+constexpr double kFreqSmoothT = 2.0;
+constexpr double kLockTolFrac = 0.1;
+inline double FreqSmoothAlpha(double dt) { return std::fmin(1.0, dt / kFreqSmoothT); }
+
 // --- strip chart (addition, user request): S+, S−, R and Ω over the last kStripWindow units of model time ---
 constexpr double kStripWindow = 100.0;
 constexpr float kStripW = 380.f, kStripH = 230.f;  // CSS px (× UI scale), bottom-right of the canvas
