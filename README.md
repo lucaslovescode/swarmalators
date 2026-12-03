@@ -140,3 +140,7 @@ reference/            the original browser version
   *Nature Communications* **8**, 1504 (2017).
 - [raylib](https://www.raylib.com/) and [raygui](https://github.com/raysan5/raygui) by Ramon Santamaria (zlib license).
 - DejaVu fonts, under the Bitstream Vera license (`assets/fonts/LICENSE-DejaVu.txt`).
+
+## License
+
+MIT. See [LICENSE](LICENSE). The bundled DejaVu fonts keep their own license.
