@@ -158,6 +158,18 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   time (`model::kStripWindow`). One sample per frame that stepped (`strip` in main.cpp, GPU stats 1–2 frames old).
   Rewinding shows the chart up to the shown snapshot; resuming drops the discarded future. Dev flag `--strip`.
 
+## Parameter ramp (addition, user request)
+
+- Menu → Experiment → "Parameter ramp": K, J or τ from → to → from at `rate` per unit model time (typed, 1e-4 to
+  5e-2), advanced in main.cpp by rate·(model time stepped). It records (t, value, leg, S+, S−, R, L_abs, Ω) every
+  stepping frame (`rampLog`); a plot inset (bottom-right; the strip chart stacks above it) draws S+, S−, R against
+  the parameter, out leg solid, back leg dashed. "Save CSV" writes `ramps/ramp_<P>_<stamp>.csv` next to the exe.
+  Ramping J or K widens custom ranges if needed; ramping τ turns the torque on. Rewinding does not undo the ramp.
+  Dev flag `--ramp P:FROM:TO:RATE` (P = K, J or tau) starts one at launch.
+- Loop width depends on the rate: at J = 1, η = 0.02, rate 0.003 the phase wave survives up to K ≈ +0.25 on the way
+  back; the adiabatic CLI sweep (`--sweep-K --adiabatic`, ≈ 0.00025 per unit t) gives ≈ +0.05–0.1. Use ≲ 3e-4
+  for near-adiabatic loops.
+
 ## Co-rotating frame (addition, user request: view only, the dynamics are unchanged)
 
 - "Co-rotating frame" in the Menu dropdown: the view turns about the COM at the swarm's mean angular velocity
@@ -200,7 +212,7 @@ Sanity checks: Phase wave → S+ ≈ 1 (or S− ≈ 1); Static sync → R ≈ 1;
   same factor (max 90% of the monitor). Dots and the canvas are not scaled.
   **Menu (addition, user request):** a "Menu ▾" button at the top-left of the canvas opens a dropdown with tabs
   (`UiMenu`): *Model* (Phase noise η, Torque τ, Time step dt: checked = on with its slider), *View* (Order-parameter chart, Co-rotating
-  frame) and *Experiment* (Custom J, K ranges). It stays open while
+  frame) and *Experiment* (Parameter ramp, Custom J, K ranges). It stays open while
   the canvas is used (closes with the button or Esc); the canvas pointer ignores it (`UiMenuRect`).
   Panel groups: States (preset grid) · Coupling (J, K, σ) · Cursor (strength, radius) ·
   Simulation (N, Speed, History, Pause/Reset/Trails/Phase plot) · equation/citation footer.

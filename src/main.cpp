@@ -62,6 +62,7 @@ struct Args {
     double dt = model::kDt;       // time step: initial GUI value and the sweep's
     bool phasePlot = false;       // dev: start with the (φ, θ) inset on
     bool strip = false;           // dev: start with the strip chart on
+    std::string ramp;             // dev: --ramp P:FROM:TO:RATE starts a parameter ramp (P = K, J or tau)
     bool frameOn = false;         // --corotate: start in the co-rotating frame
     std::string csv;
 };
@@ -120,6 +121,7 @@ Args ParseArgs(int argc, char** argv) {
             a.torque = std::clamp(std::atof(next()), -model::kTorqueMax, model::kTorqueMax);
         else if (!std::strcmp(s, "--phase-plot")) a.phasePlot = true;
         else if (!std::strcmp(s, "--strip")) a.strip = true;
+        else if (!std::strcmp(s, "--ramp")) a.ramp = next();
         else if (!std::strcmp(s, "--corotate")) a.frameOn = true;
         else if (!std::strcmp(s, "--steps")) a.sweepSteps = std::atoi(next());
         else if (!std::strcmp(s, "--adiabatic")) a.sweepAdiabatic = true;
@@ -141,7 +143,7 @@ Args ParseArgs(int argc, char** argv) {
                         "  --seed S          RNG seed (default: random)\n"
                         "  --size WxH        initial window size (default 1280x800)\n"
                         "  --ui-scale S      text/panel scale (default: the monitor's DPI scale, e.g. 1.25)\n"
-                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F] [--phase-plot] [--strip] [--corotate]\n");
+                        "dev: --shot file.png [--frames N] [--preset i] [--cursor] [--trails] [--n N] [--zoom Z] [--rewind-frames K] [--screenshot-at F] [--phase-plot] [--strip] [--corotate] [--ramp P:FROM:TO:RATE]\n");
             std::exit(0);
         }
     }
@@ -713,6 +715,29 @@ std::string SaveCanvasScreenshot(const RenderTexture2D& canvas) {
     return ok ? path : std::string();
 }
 
+// Ramp record as CSV in ramps/ next to the executable; returns the path, or "" on failure / nothing to save.
+std::string SaveRampCsv(const std::vector<RampSample>& log, const RampState& r, const model::Params& P, int N) {
+    if (log.empty()) return std::string();
+    const std::string dir = std::string(GetApplicationDirectory()) + "ramps";
+    if (!DirectoryExists(dir.c_str())) MakeDirectory(dir.c_str());
+    char stamp[32];
+    const std::time_t now = std::time(nullptr);
+    std::strftime(stamp, sizeof stamp, "%Y%m%d_%H%M%S", std::localtime(&now));
+    const char* pn = r.param == 0 ? "K" : r.param == 1 ? "J" : "tau";
+    std::string path = dir + "/ramp_" + pn + "_" + stamp + ".csv";
+    for (int k = 2; FileExists(path.c_str()); k++) path = dir + "/ramp_" + pn + "_" + stamp + "_" + std::to_string(k) + ".csv";
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return std::string();
+    std::fprintf(f, "# ramp of %s: %g -> %g -> %g at %g per unit time; J=%g K=%g sigma=%g eta=%g tau=%g dt=%g N=%d\n",
+                 pn, r.from, r.to, r.from, r.rate, P.J, P.K, P.S, P.EtaEff(), P.TorqueEff(), P.DtEff(), N);
+    std::fprintf(f, "t,%s,leg,Splus,Sminus,R,L_abs,Omega\n", pn);
+    for (const RampSample& s : log)
+        std::fprintf(f, "%.4f,%.6f,%s,%.6f,%.6f,%.6f,%.6e,%.6e\n", s.t, s.value, s.leg == 0 ? "out" : "back", s.Sp, s.Sm,
+                     s.R, s.Labs, s.Om);
+    const bool ok = std::fclose(f) == 0;
+    return ok ? path : std::string();
+}
+
 double NowMs() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
@@ -790,6 +815,16 @@ int main(int argc, char** argv) {
     ui.P.dtOn = args.dt != model::kDt;
     ui.phasePlot = args.phasePlot;
     ui.strip = args.strip;
+    if (!args.ramp.empty()) {
+        char pn[8] = "";
+        double f, t, r;
+        if (std::sscanf(args.ramp.c_str(), "%7[^:]:%lf:%lf:%lf", pn, &f, &t, &r) == 4) {
+            ui.ramp.param = !std::strcmp(pn, "J") ? 1 : !std::strcmp(pn, "tau") ? 2 : 0;
+            ui.ramp.from = f; ui.ramp.to = t;
+            ui.ramp.rate = std::clamp(r, model::kRampRateMin, model::kRampRateMax);
+            ui.ramp.startReq = true;
+        }
+    }
     ui.frameOn = args.frameOn;
     if (args.n > 0) ui.P.N = std::clamp(args.n, model::kNMin, ui.nMax);
     double camX = 0, camY = 0;
@@ -800,6 +835,7 @@ int main(int argc, char** argv) {
     std::vector<double> histTime;   // model time per history slot (dt can change mid-run)
     double simTime = 0;             // model time since the last (re)initialization
     std::vector<StripSample> strip; // strip-chart samples, oldest first (window: model::kStripWindow)
+    std::vector<RampSample> rampLog;  // parameter-ramp record (kept across re-inits until cleared / restarted)
     double omegaNow = 0;            // swarm's mean angular velocity, last measured
     bool omegaValid = false;
 
@@ -972,6 +1008,36 @@ int main(int argc, char** argv) {
             cursor.y = camY + sa * dx + ca * dy;
         }
 
+        // --- parameter ramp requests (the ramp itself advances with the simulation below) ---
+        auto setRampParam = [&]() {
+            RampState& rp = ui.ramp;
+            if (rp.param == 0) ui.P.K = rp.value;
+            else if (rp.param == 1) ui.P.J = rp.value;
+            else { ui.P.torque = rp.value; ui.P.torqueOn = true; }
+            UiIncludeInRanges(ui.P);
+        };
+        if (ui.ramp.startReq) {
+            ui.ramp.startReq = false;
+            if (ui.ramp.from != ui.ramp.to) {
+                ui.ramp.running = true;
+                ui.ramp.leg = 0;
+                ui.ramp.value = ui.ramp.from;
+                rampLog.clear();
+                setRampParam();
+            }
+        }
+        if (ui.ramp.stopReq) { ui.ramp.stopReq = false; ui.ramp.running = false; }
+        if (ui.ramp.clearReq) { ui.ramp.clearReq = false; ui.ramp.running = false; rampLog.clear(); }
+        if (ui.ramp.saveReq) {
+            ui.ramp.saveReq = false;
+            const std::string path = SaveRampCsv(rampLog, ui.ramp, ui.P, useGpu ? gpu.N() : sim.N());
+            toast = rampLog.empty() ? "Nothing to save: run a ramp first"
+                    : path.empty()  ? "Could not write the ramp CSV"
+                                    : std::string("Saved ramps/") + GetFileName(path.c_str());
+            if (!path.empty()) TraceLog(LOG_INFO, "RAMP: %s", path.c_str());
+            toastUntil = GetTime() + kToastSeconds;
+        }
+
         // --- simulate ---
         if (!ui.paused && !reviewing) {
             if (histPos > 0) {  // resuming from an earlier point: its old future is discarded
@@ -1015,6 +1081,24 @@ int main(int argc, char** argv) {
                 if (!useGpu) o = sim.orderParams();
                 else { ok = gpuStatsSeen; o = gpuStats.op; }
                 if (ok) strip.push_back({simTime, (float)o.Splus, (float)o.Sminus, (float)o.R, (float)omegaNow});
+                // Parameter ramp: advance the value by rate·(model time stepped), record, turn at `to`, stop at `from`
+                RampState& rp = ui.ramp;
+                if (rp.running) {
+                    if (ok) {
+                        const RotationStats rs = useGpu ? gpuStats.rot : sim.rotation();
+                        rampLog.push_back({simTime, rp.value, rp.leg, (float)o.Splus, (float)o.Sminus, (float)o.R,
+                                           (float)rs.Labs, (float)omegaNow});
+                    }
+                    const double target = rp.leg == 0 ? rp.to : rp.from;
+                    const double dir = target >= rp.value ? 1.0 : -1.0;
+                    rp.value += dir * rp.rate * dt * lastSteps;
+                    if (dir * (rp.value - target) >= 0) {
+                        rp.value = target;
+                        if (rp.leg == 0) rp.leg = 1;
+                        else rp.running = false;
+                    }
+                    setRampParam();
+                }
                 while (!strip.empty() && strip.front().t < simTime - model::kStripWindow) strip.erase(strip.begin());
             }
         }
@@ -1132,9 +1216,12 @@ int main(int argc, char** argv) {
         hud.frameOmega = omegaNow;
         if (GetTime() < toastUntil) UiToast({0, 0, (float)W, (float)H}, toast.c_str());
         UiHud({0, 0, (float)W, (float)H}, hud);
-        if (ui.strip) {
-            const double shown = histPos > 0 ? histTime[hist.SlotBack(histPos)] : simTime;
-            UiStripChart({0, 0, (float)W, (float)H}, strip, shown);
+        {
+            const float rampH = UiRampPlot({0, 0, (float)W, (float)H}, rampLog, ui.ramp);
+            if (ui.strip) {
+                const double shown = histPos > 0 ? histTime[hist.SlotBack(histPos)] : simTime;
+                UiStripChart({0, 0, (float)W, (float)H}, strip, shown, rampH);
+            }
         }
         UiMenu({0, 0, (float)W, (float)H}, ui, omegaNow, omegaValid);  // after the canvas overlays: on top
 

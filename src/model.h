@@ -92,6 +92,10 @@ constexpr double kCouplingBoundMax = 10.0;
 constexpr double kStripWindow = 100.0;
 constexpr float kStripW = 380.f, kStripH = 230.f;  // CSS px (× UI scale), bottom-right of the canvas
 
+// --- parameter ramp (addition, user request): sweeps K, J or τ from → to → from at a fixed rate ---
+constexpr double kRampRateMin = 0.0001, kRampRateMax = 0.05;  // per unit model time
+constexpr float kRampPlotW = 380.f, kRampPlotH = 230.f;  // CSS px (× UI scale), bottom-right of the canvas
+
 // --- (φ, θ) phase plot (addition, user request): inset over the canvas, top-right ---
 constexpr float kPhasePlotPx = 240.f;     // CSS px square (× UI scale)
 constexpr float kPhasePlotMargin = 16.f;  // CSS px from the canvas edges

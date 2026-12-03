@@ -16,12 +16,28 @@ constexpr Color muted = {0x8a, 0x90, 0xa6, 255};
 constexpr Color accent = {0x8f, 0xb4, 0xff, 255};
 }  // namespace pal
 
+// Parameter ramp (addition, user request): drives K, J or τ from → to and back at `rate` per unit model
+// time while recording the order parameters, so hysteresis loops draw themselves. The UI edits the settings
+// and sets the *Req flags; main.cpp runs it.
+struct RampState {
+    int param = 0;            // 0 K, 1 J, 2 τ
+    double from = 0.5, to = -0.5, rate = 0.005;
+    bool show = true;         // ramp plot inset
+    bool running = false;     // set by main
+    int leg = 0;              // 0 from → to, 1 back to from (set by main)
+    double value = 0;         // current ramped value (set by main)
+    bool startReq = false, stopReq = false, saveReq = false, clearReq = false;
+};
+struct RampSample { double t, value; int leg; float Sp, Sm, R, Labs, Om; };
+const char* RampParamName(int param);  // "K", "J", "τ"
+
 struct UiState {
     model::Params P;
     bool paused = false;
     bool trails = false;
     bool phasePlot = false;  // (φ, θ) inset (addition, user request)
     bool strip = false;      // order-parameter strip chart (addition, user request)
+    RampState ramp;
     // co-rotating frame (addition, user request; view only): the view turns at the swarm's Ω = L / I
     bool frameOn = false;
     int nMax = model::kNMaxGpu;  // N slider max (kNMaxCpu in --cpu mode)
@@ -31,6 +47,7 @@ struct UiState {
     double histBack = 0;   // model time back from the newest snapshot
     std::vector<SavedParams> saved;  // user-named parameter sets (the panel edits this list)
 };
+
 
 // What the panel asked for this frame (applied by main after drawing).
 struct UiActions {
@@ -77,7 +94,12 @@ void UiToast(Rectangle canvas, const char* msg);  // small status box, top-left 
 struct StripSample { double t; float Sp, Sm, R, Om; };
 // Strip chart inset, bottom-right of the canvas: S+, S−, R (0–1) and Ω = L / I over the model-time window
 // ending at tNow (the shown state; samples after it are skipped while rewinding).
-void UiStripChart(Rectangle canvas, const std::vector<StripSample>& samples, double tNow);
+void UiStripChart(Rectangle canvas, const std::vector<StripSample>& samples, double tNow, float bottomOffset = 0);
+// Ramp plot inset, bottom-right: S+, S−, R against the ramped parameter, out leg solid, back leg dashed.
+// Returns its height + margin in px (0 when nothing is drawn) so the strip chart can sit above it.
+float UiRampPlot(Rectangle canvas, const std::vector<RampSample>& log, const RampState& r);
+// Widen the J / K slider bounds (custom ranges) to include P's values, like loading a saved set.
+void UiIncludeInRanges(const model::Params& P);
 
 // "Menu" button + dropdown at the top-left of the canvas (addition, user request): checkable phase noise η,
 // torque τ (checked = on, with its slider), co-rotating frame (shows frameOmega = L / I) and custom J, K ranges.

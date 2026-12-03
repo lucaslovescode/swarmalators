@@ -582,7 +582,29 @@ void RangesEditor(float x, float& y, float w, model::Params& P) {
     y -= Px(kBtnGap);
 }
 
+// Number entry box: shows `v`, edits on click, applies on Enter / click elsewhere (clamped to [lo, hi]),
+// Esc or an invalid entry reverts.
+void NumberBox(Rectangle r, BoundBox& b, double& v, double lo, double hi, int decimals) {
+    if (!b.edit) std::snprintf(b.buf, sizeof b.buf, "%.*f", decimals, v);
+    if (b.edit && IsKeyPressed(KEY_ESCAPE)) b.edit = false;
+    if (GuiTextBox(r, b.buf, sizeof b.buf, b.edit)) {
+        if (!b.edit) {
+            b.edit = true;
+        } else {
+            b.edit = false;
+            char* end = nullptr;
+            const double x = std::strtod(b.buf, &end);
+            if (end != b.buf) v = std::clamp(x, lo, hi);
+        }
+    }
+}
+BoundBox gRampBox[3];  // ramp from, to, rate
+
 }  // namespace
+
+const char* RampParamName(int param) { return param == 0 ? "K" : param == 1 ? "J" : "τ"; }
+
+void UiIncludeInRanges(const model::Params& P) { IncludeInRanges(P); }
 
 // ---------------------------------------------------------------------------------------------
 
@@ -656,6 +678,7 @@ bool UiSavedActive(const model::Params& P, const SavedParams& e) {
 bool UiTextEditing() {
     bool any = gNameEdit;
     for (const BoundBox& b : gBound) any = any || b.edit;
+    for (const BoundBox& b : gRampBox) any = any || b.edit;
     return any;
 }
 
@@ -902,7 +925,7 @@ bool CheckRow(float x, float& y, const char* label, bool& on) {
 Rectangle UiMenuRect() { return gMenuBlock; }
 
 bool UiMenuActive(const UiState& s) {
-    return s.P.etaOn || s.P.torqueOn || s.P.dtOn || s.frameOn || gCustomRanges;
+    return s.ramp.running || s.P.etaOn || s.P.torqueOn || s.P.dtOn || s.frameOn || gCustomRanges;
 }
 
 void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaValid) {
@@ -964,6 +987,59 @@ void UiMenu(Rectangle canvas, UiState& s, double frameOmega, bool frameOmegaVali
             y += F.mono12.baseSize;
         }
     } else {
+        // Parameter ramp
+        RampState& r = s.ramp;
+        Text(F.mono11, "PARAMETER RAMP", x, y, pal::muted, F.mono11.baseSize * 0.08f);
+        y += Px(13) + Px(kCtrlGap) * 2;
+        {
+            const float bw = (w - 2 * Px(kBtnGap)) / 3, bh = Px(26);
+            for (int k = 0; k < 3; k++)
+                if (Button({x + k * (bw + Px(kBtnGap)), y, bw, bh}, RampParamName(k), r.param == k, TEXT_ALIGN_CENTER) &&
+                    !r.running) {
+                    if (k != r.param) { r.from = k == 2 ? 0.0 : r.from; r.to = k == 2 ? 0.5 : r.to; }
+                    r.param = k;
+                }
+            y += bh + Px(kBtnGap);
+        }
+        {
+            const double lim = r.param == 2 ? model::kTorqueMax : model::kCouplingBoundMax;
+            const float rowH = Px(kBtnH), labW = Px(40), toW = Px(28);
+            const float boxW = (w - labW - toW) / 2;
+            Text(F.body13, "from", x, y + (rowH - F.body13.baseSize) / 2, pal::fg);
+            Text(F.body12, "to", x + labW + boxW + (toW - TextW(F.body12, "to")) / 2, y + (rowH - F.body12.baseSize) / 2,
+                 pal::muted);
+            NumberBox({x + labW, y, boxW, rowH}, gRampBox[0], r.from, -lim, lim, 2);
+            NumberBox({x + labW + boxW + toW, y, boxW, rowH}, gRampBox[1], r.to, -lim, lim, 2);
+            y += rowH + Px(kGroupGap);
+        }
+        {  // rate: typed, since useful values span 1e-4 (near-adiabatic) to 5e-2
+            const float rowH = Px(kBtnH), labW = Px(40);
+            Text(F.body13, "rate", x, y + (rowH - F.body13.baseSize) / 2, pal::fg);
+            const float boxW = (w - labW) / 2;
+            NumberBox({x + labW, y, boxW, rowH}, gRampBox[2], r.rate, model::kRampRateMin, model::kRampRateMax, 4);
+            Text(F.body12, "per unit t", x + labW + boxW + Px(8), y + (rowH - F.body12.baseSize) / 2, pal::muted);
+            y += rowH + Px(kGroupGap);
+        }
+        {
+            const float bw = (w - 2 * Px(kBtnGap)) / 3, bh = Px(kBtnH);
+            if (Button({x, y, bw, bh}, r.running ? "Stop" : "Run", r.running, TEXT_ALIGN_CENTER)) {
+                if (r.running) r.stopReq = true; else r.startReq = true;
+            }
+            if (Button({x + bw + Px(kBtnGap), y, bw, bh}, "Save CSV", false, TEXT_ALIGN_CENTER)) r.saveReq = true;
+            if (Button({x + 2 * (bw + Px(kBtnGap)), y, bw, bh}, "Clear", false, TEXT_ALIGN_CENTER)) r.clearReq = true;
+            y += bh + Px(kCtrlGap) * 2;
+        }
+        {
+            const char* st = r.running ? TextFormat("%s %s = %+.3f", r.leg == 0 ? "out" : "back", RampParamName(r.param), r.value)
+                                       : TextFormat("%s: %+.2f → %+.2f → %+.2f, %.0f t", RampParamName(r.param), r.from, r.to,
+                                                    r.from, 2 * std::fabs(r.to - r.from) / r.rate);
+            Text(F.mono11, st, x, y, pal::muted);
+            y += F.mono11.baseSize + Px(kCtrlGap) * 2;
+        }
+        CheckRow(x, y, "Show ramp plot", r.show);
+        y += Px(kMenuItemGap) * 1.5f;
+        DrawLineEx({x, y}, {x + w, y}, 1, pal::line);
+        y += Px(kMenuItemGap);
         // Custom J / K slider bounds; off = the reference's
         if (CheckRow(x, y, "Custom J, K ranges", gCustomRanges)) {
             for (BoundBox& b : gBound) b.edit = false;
@@ -1008,10 +1084,10 @@ void StripLine(const std::vector<StripSample>& v, double t0, double t1, double l
 }
 }  // namespace
 
-void UiStripChart(Rectangle canvas, const std::vector<StripSample>& v, double tNow) {
+void UiStripChart(Rectangle canvas, const std::vector<StripSample>& v, double tNow, float bottomOffset) {
     const Font& m = F.mono11;
     const float W = Px(model::kStripW), H = Px(model::kStripH), margin = Px(16);
-    const Rectangle box = {canvas.x + canvas.width - margin - W, canvas.y + canvas.height - margin - H, W, H};
+    const Rectangle box = {canvas.x + canvas.width - margin - W, canvas.y + canvas.height - margin - H - bottomOffset, W, H};
     DrawRectangleRec(box, Fade(pal::panel, 0.92f));
     DrawRectangleLinesEx(box, 1, pal::line);
     const double t1 = std::max(tNow, model::kStripWindow), t0 = t1 - model::kStripWindow;
@@ -1078,6 +1154,101 @@ void UiStripChart(Rectangle canvas, const std::vector<StripSample>& v, double tN
     const char* tl = TextFormat("t %.0f", t0), *tr = TextFormat("%.0f", t1);
     Text(m, tl, bot.x, box.y + box.height - Px(6) - lh, pal::muted);
     Text(m, tr, bot.x + bot.width - TextW(m, tr), box.y + box.height - Px(6) - lh, pal::muted);
+}
+
+namespace {
+// Dashed polyline: dash / gap lengths in px, carried across segments.
+void DashedSeg(Vector2 a, Vector2 b, float& phase, float dash, float gap, float width, Color c) {
+    const float len = std::hypot(b.x - a.x, b.y - a.y);
+    float pos = 0;
+    while (pos < len) {
+        const float period = dash + gap;
+        const float inPeriod = std::fmod(phase, period);
+        const float left = (inPeriod < dash ? dash : period) - inPeriod;
+        const float step = std::fmin(left, len - pos);
+        if (inPeriod < dash) {
+            const float t0 = pos / len, t1 = (pos + step) / len;
+            DrawLineEx({a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0}, {a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1},
+                       width, c);
+        }
+        pos += step;
+        phase += step;
+    }
+}
+}  // namespace
+
+float UiRampPlot(Rectangle canvas, const std::vector<RampSample>& log, const RampState& r) {
+    if (!r.show || log.empty()) return 0;
+    const Font& m = F.mono11;
+    const float W = Px(model::kRampPlotW), H = Px(model::kRampPlotH), margin = Px(16), lh = m.baseSize;
+    const Rectangle box = {canvas.x + canvas.width - margin - W, canvas.y + canvas.height - margin - H, W, H};
+    DrawRectangleRec(box, Fade(pal::panel, 0.92f));
+    DrawRectangleLinesEx(box, 1, pal::line);
+    const char* pn = RampParamName(r.param);
+    float y = box.y + Px(6);
+    Text(m, TextFormat("ramp: order parameters vs %s", pn), box.x + Px(8), y, pal::muted);
+    {  // legend: colors = series, solid = out, dashed = back
+        const char* names[3] = {"S+", "S−", "R"};
+        const Color cols[3] = {kSeriesSp, kSeriesSm, kSeriesR};
+        float lx = box.x + box.width - Px(8);
+        for (int k = 2; k >= 0; k--) {
+            lx -= TextW(m, names[k]);
+            Text(m, names[k], lx, y, pal::fg);
+            lx -= Px(14);
+            DrawLineEx({lx, y + lh / 2}, {lx + Px(10), y + lh / 2}, Px(2), cols[k]);
+            lx -= Px(10);
+        }
+    }
+    y += lh + Px(4);
+    {
+        const float lx = box.x + Px(8);
+        DrawLineEx({lx, y + lh / 2}, {lx + Px(18), y + lh / 2}, Px(1.6f), pal::fg);
+        Text(m, TextFormat("out (%+.2f → %+.2f)", r.from, r.to), lx + Px(22), y, pal::muted);
+        const float lx2 = box.x + box.width / 2 + Px(10);
+        float ph = 0;
+        DashedSeg({lx2, y + lh / 2}, {lx2 + Px(18), y + lh / 2}, ph, Px(4), Px(3), Px(1.6f), pal::fg);
+        Text(m, "back", lx2 + Px(22), y, pal::muted);
+    }
+    y += lh + Px(8);
+    const float padL = TextW(m, "0.0") + Px(12), padR = Px(12), padB = lh + Px(10);
+    const Rectangle pr = {box.x + padL, y, box.width - padL - padR, box.y + box.height - padB - y};
+    for (double g : {0.0, 0.5, 1.0}) {
+        const float gy = pr.y + (float)(1 - g) * pr.height;
+        DrawLineEx({pr.x, gy}, {pr.x + pr.width, gy}, 1, Fade(pal::line, g == 0.0 ? 1.f : 0.6f));
+        const char* lab = TextFormat("%.1f", g);
+        Text(m, lab, pr.x - Px(6) - TextW(m, lab), gy - lh / 2, pal::muted);
+    }
+    const double lo = std::min(r.from, r.to), hi = std::max(r.from, r.to);
+    const double span = std::max(hi - lo, 1e-9);
+    for (int k = 0; k <= 4; k++) {  // parameter ticks
+        const double v = lo + span * k / 4;
+        const float gx = pr.x + pr.width * k / 4.f;
+        DrawLineEx({gx, pr.y + pr.height}, {gx, pr.y + pr.height + Px(3)}, 1, pal::line);
+        const char* lab = TextFormat("%+.2f", v);
+        const float tw = TextW(m, lab);
+        Text(m, lab, std::clamp(gx - tw / 2, box.x + Px(4), box.x + box.width - Px(4) - tw), pr.y + pr.height + Px(5),
+             pal::muted);
+    }
+    auto map = [&](double v, double f) {
+        return Vector2{pr.x + (float)((v - lo) / span) * pr.width, pr.y + (float)(1 - std::clamp(f, 0.0, 1.0)) * pr.height};
+    };
+    const Color cols[3] = {kSeriesR, kSeriesSm, kSeriesSp};  // R first so S± draw on top
+    for (int series = 0; series < 3; series++) {
+        float ph = 0;
+        for (size_t i = 1; i < log.size(); i++) {
+            const RampSample& a = log[i - 1];
+            const RampSample& b = log[i];
+            auto get = [series](const RampSample& s) { return series == 0 ? s.R : series == 1 ? s.Sm : s.Sp; };
+            const Vector2 pa = map(a.value, get(a)), pb = map(b.value, get(b));
+            if (b.leg == 0) DrawLineEx(pa, pb, Px(1.6f), cols[series]);
+            else DashedSeg(pa, pb, ph, Px(4), Px(3), Px(1.6f), cols[series]);
+        }
+    }
+    if (r.running) {  // current value marker
+        const float gx = map(r.value, 0).x;
+        DrawLineEx({gx, pr.y}, {gx, pr.y + pr.height}, 1, Fade(pal::fg, 0.35f));
+    }
+    return H + margin;
 }
 
 Rectangle UiPhasePlotFrame(Rectangle canvas) {
