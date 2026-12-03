@@ -4,6 +4,10 @@ An interactive, GPU-accelerated simulation of **swarmalators**: particles that b
 oscillate in phase, with each one coupling to the other. It's written in C++ with raylib and OpenGL 4.3
 compute shaders, so it runs live with tens of thousands of particles.
 
+**[⬇ Download for Windows](https://github.com/lucaslovescode/swarmulators/releases/latest/download/swarmalator.exe)**
+(a single 64-bit `.exe` with no installer; needs OpenGL 4.3) ·
+[all releases](https://github.com/lucaslovescode/swarmulators/releases)
+
 ![Active phase wave, N = 3,000](assets/screenshot.png)
 
 *The active phase wave (J = 1, K = −0.75) with 3,000 particles. Color is each particle's phase.*
@@ -52,6 +56,13 @@ which remains the source of truth for the equations and defaults.
 - **Zoom, screenshots, trails, fullscreen.** The UI scales with the monitor's DPI.
 - **Headless tools:** preset sanity checks, CPU-vs-GPU validation, and multithreaded (J, K) parameter sweeps
   with CSV output.
+
+## Running on Windows
+
+Download `swarmalator.exe` from the [latest release](https://github.com/lucaslovescode/swarmulators/releases/latest)
+and run it. It's unsigned, so Windows SmartScreen may warn on the first launch: click **More info → Run
+anyway**. Saved parameter sets and screenshots are written next to the exe, so keep it in a folder you can
+write to.
 
 ## Building
 
