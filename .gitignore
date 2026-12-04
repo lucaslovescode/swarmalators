@@ -3,3 +3,4 @@ build*/
 *.png
 !assets/**/*.png
 !assets/*.png
+research/
